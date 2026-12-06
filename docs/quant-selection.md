@@ -21,7 +21,7 @@
 | “高分”门槛（70 分）、覆盖率收缩 | 没有回测 |
 | 波段的破位、阴跌否决 | 没有回测，而且和模型排名的偏好方向相反（模型偏爱 60 日线下方、离低点近的股票） |
 | 时机层的按市值分组、趋势回踩分 | 没有回测；按市值分组后已经不是验证过的那个模型排名 |
-| L1 总仓位上限 | 没有回测。`quant/research_layered_selection.py` 测的就是它，但还没跑；回测里的 L1 只看均线宽度和成交额，线上还加了指数趋势，两边要先对齐 |
+| L1 总仓位上限 | 没有回测。`quant/research_layered_selection.py` 已在 2026-12-06 与线上 `market_regime.py` 对齐沪深 300 / 中证 1000 指数趋势和经验分位口径，并补齐事前标准（`docs/quant-selection-v2-plan.md`）与 `final` 一次性独占锁，待研究数据目录拉齐后运行 |
 
 ## 和操作计划统一的三处（2026-11-18）
 
@@ -43,5 +43,5 @@
 
 ## 还没做的
 
-1. 补回测：先写通过标准，再用 2018 年以前的数据测 L1 仓位上限和分层总分；通过了再测 2019 年以后，只跑一次。需要先装好计算环境；`quant/research_data.py` 已补齐按报告期批量拉取 6 套季频 VIP 财报（`income_vip`/`balancesheet_vip`/`cashflow_vip`/`fina_indicator_vip`/`forecast_vip`/`express_vip`，保留 `ann_date` 披露日），拉完本地财报文件并补齐历史全市场公告（L6）后即可按标准验证。
+1. 跑离线实证验证：事前标准已于 2026-12-06 写入 `docs/quant-selection-v2-plan.md`，`quant/research_panel.py` 已接入按真实披露日（`ann_date <= trade_date`）构建的季频 VIP 财报 PIT 矩阵，`quant/research_selection_v2.py`（行业分散 + PIT 排雷 + `limit_hits_20` 二期模型）与对齐后的 `quant/research_layered_selection.py` 已就绪。在独立研究目录拉齐 `research_data` 后依次运行 `dev`（`<=2018`）与一次性 `final`（`>=2019`），结果原样写入文档。
 2. 单只股票的对账：每天的结论已经存在快照表里，可以加一个自动对账，“高分”和“低分或排除”到期后和全市场平均比，攒 2 到 3 个月再看。前提是这期间不改权重、不回头重算旧日期。挑战者的整体成绩已经在自动选股的历史战绩里了。

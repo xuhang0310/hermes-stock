@@ -14,6 +14,8 @@ import threading
 import time
 from collections import Counter
 from datetime import datetime
+from itertools import combinations
+from statistics import median
 from typing import Any, Iterable
 
 from sqlalchemy import func, select
@@ -30,6 +32,7 @@ from backend.app.quant.automatic_selection_scoring import (
     _requires_valuation,
     uses_layered_score,
     uses_model_rank,
+    uses_model_quality,
     validate_config,
 )
 
@@ -47,10 +50,15 @@ LAYERED_NOTE = (
     "没有经过历史回测。它作为挑战者，和模型排名前 30 用同一个选股池、同样每 10 个交易日换仓，"
     "并排记录上线后的成绩，好不好要看前瞻评估。"
 )
+MODEL_QUALITY_NOTE = (
+    "模型优选在模型排名基础上剔除近期重大利空与最新已披露财报中的高负债亏损股，"
+    "单行业最多 4 只，每 10 个交易日更新名单。挑战者观察中，未验证，效果以独立研究和前瞻评估记录为准。"
+)
 SCHEDULE_NOTE = "每个交易日 17:30 自动同步收盘数据（失败每 30 分钟重试到 22:00），成功后自动选股。"
 
 # (key, 名称, 包含的特征, 计分方向说明)
 DIMENSIONS: tuple[tuple[str, str, tuple[str, ...], str], ...] = (
+    ("quality_model", "模型优选", ("model_quality",), "在模型排名基础上剔除重大利空与高负债亏损股，并限制单行业不超过 4 只（挑战者观察中，未验证）"),
     ("value", "估值", ("value_pe", "value_pb"), "市盈率、市净率越低越加分"),
     ("trend", "走势", ("momentum_20",), "近 20 个交易日涨得越多越加分（已复权）"),
     ("activity", "活跃度", ("liquidity_20",), "近 20 个交易日日均成交额越大越加分"),
@@ -70,6 +78,7 @@ DIMENSIONS: tuple[tuple[str, str, tuple[str, ...], str], ...] = (
 )
 _EXTRA_DIMENSION = ("extra", "附加因子", "策略额外配置的 TuShare 因子，按配置方向计分")
 _SHORT_PHRASES = {
+    "quality_model": "模型优选排名高于 {score}% 的股票",
     "value": "估值比 {score}% 的股票便宜",
     "trend": "走势强于 {score}% 的股票",
     "activity": "成交比 {score}% 的股票活跃",
@@ -79,6 +88,7 @@ _SHORT_PHRASES = {
     "extra": "附加因子好于 {score}% 的股票",
 }
 _GROUP_PHRASES = {
+    "quality_model": "模型优选排名靠前（未验证）",
     "value": "整体估值偏低",
     "trend": "近期走势偏强",
     "activity": "成交活跃",
@@ -284,7 +294,10 @@ def _rebalance_digest(view: dict[str, Any], operation: dict[str, Any]) -> dict[s
     if basket:
         lines += [basket["text"], ""]
     lines.append(_digest_track_line(view.get("track_brief")))
-    lines.append(f"完整的 {len(picks)} 只名单在系统「自动选股」页面查看。这份名单要整体等额持有才是验证过的用法，只挑其中几只没有依据。")
+    if (view.get("strategy") or {}).get("validation_status") == "unvalidated":
+        lines.append(f"完整的 {len(picks)} 只名单在系统「自动选股」页面查看。挑战者观察中，未验证，仅记录前瞻表现。")
+    else:
+        lines.append(f"完整的 {len(picks)} 只名单在系统「自动选股」页面查看。这份名单要整体等额持有才是验证过的用法，只挑其中几只没有依据。")
     lines.append(DISCLAIMER)
     return {
         **base,
@@ -298,10 +311,23 @@ def operation_view(
     run: dict[str, Any], picks: list[dict[str, Any]], removed: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """今天要不要动：定期换仓的方案在换仓日列调入调出，其余日子说不用动；每天重挑的方案只说明名单会天天变。"""
-    rule = _run_config(run).get("rebalance") or {}
+    config = _run_config(run)
+    rule = config.get("rebalance") or {}
     state = (run.get("sync_summary") or {}).get("rebalance") or {}
     added = [{"symbol": pick["symbol"], "name": pick["name"]} for pick in picks if pick["change_state"] == "added"]
     retained = sum(pick["change_state"] == "retained" for pick in picks)
+    if uses_model_quality(config) or uses_layered_score(config):
+        every = int(rule.get("every_days") or 1)
+        due = bool(state.get("due"))
+        return {
+            "kind": "rebalance" if due else "hold", "text": (
+                f"今天更新观察名单：新增 {len(added)} 只，移出 {len(removed)} 只，保留 {retained} 只。"
+                if due else "今天沿用观察名单。"
+            ) + "挑战者观察中（未验证），仅记录前瞻表现。",
+            "every_days": every, "days_until_next": every if due else max(1, every-int(state.get("days_since_anchor") or 0)),
+            "anchor_trade_date": state.get("anchor_trade_date"), "added": added if due else [],
+            "removed": removed, "basket": None,
+        }
     basket = _basket_view(picks)
     if not rule or not state:
         return {
@@ -371,7 +397,7 @@ def _digest_track_line(track: dict[str, Any] | None) -> str:
     if not track:
         return "**过往战绩**：选股刚开始运行，满 5 个交易日后出第一期战绩。"
     line = (
-        f"**过往战绩**：最近 {track['periods']} 期选出的股票，买入后 5 个交易日有 {track['wins']} 期"
+        f"**过往战绩**：最近 {track['periods']} 期选出的股票，观察起点后 5 个交易日有 {track['wins']} 期"
         "跑赢当天全部合格股票的平均表现"
     )
     if track.get("avg_excess_return") is None:
@@ -407,6 +433,127 @@ def track_record(*, strategy_id: int | None = None, limit: int = 60) -> dict[str
         "summary": summary,
         "notes": _track_notes(summary[0]["completed"] if summary else 0),
         "disclaimer": DISCLAIMER,
+    }
+
+
+def strategy_comparison(*, limit: int = 60, trade_date: str | None = None) -> dict[str, Any]:
+    """多方案只读横评；无到期评估的新挑战者不参与共同日期交集。"""
+    strategies = [item for item in repository.list_strategies(include_retired=False)
+                  if item.get("enabled") and item.get("lifecycle_state") != "retired"]
+    indices = repository.comparison_run_index([int(item["id"]) for item in strategies])
+    date_counts = Counter(day for index in indices.values() for day in index)
+    if trade_date is not None and trade_date not in date_counts:
+        raise LookupError("指定交易日尚无已完成的多方案对比结果")
+    as_of = trade_date or (max(date_counts, key=lambda day: (date_counts[day], day)) if date_counts else None)
+    display = repository.display_strategy() if strategies else None
+    default_id = display["id"] if display else None
+    history: dict[int, dict[str, dict[str, Any]]] = {}
+    profiles: dict[int, set[str]] = {}
+    presented = []
+    for strategy in strategies:
+        sid = int(strategy["id"])
+        config = validate_config(strategy["config"])
+        rows = repository.track_record_rows(sid, limit=limit)
+        completed = {row["target_trade_date"]: row for row in rows
+                     if (row["evaluations"].get(5) or {}).get("status") == "completed"
+                     and _finite((row["evaluations"].get(5) or {}).get("excess_return")) is not None}
+        if completed:
+            history[sid] = completed
+        rid = indices[sid].get(as_of)
+        profile = None
+        if rid:
+            detail = repository.run_detail(rid, candidate_scope="top", candidate_limit=200)
+            if detail:
+                picks = detail.get("candidates") or []
+                profiles[sid] = {item["symbol"] for item in picks}
+                profile = _comparison_profile(detail, picks)
+        validated = strategy["strategy_key"] == "model-rank-30"
+        rule = config.get("rebalance") or {}
+        presented.append({
+            "strategy_id": sid, "strategy_key": strategy["strategy_key"], "name": strategy["name"],
+            "lifecycle_state": strategy["lifecycle_state"], "is_official": bool(strategy.get("is_official")),
+            "is_default_display": sid == default_id,
+            "validation_status": "validated" if validated else "unvalidated",
+            "validation_label": "历史两关通过" if validated else "挑战者观察中（未验证）",
+            "method_brief": _comparison_method(config),
+            "rebalance_mode": "periodic" if rule else "daily",
+            "rebalance_every_days": int(rule["every_days"]) if rule else None,
+            "max_per_industry": int(config["constraints"].get("max_per_industry") or 0),
+            "latest_trade_date": max(indices[sid], default=None), "completed_runs": len(indices[sid]),
+            "portfolio_profile": profile,
+            "horizons": [_horizon_summary(horizon, rows) for horizon in EVALUATION_HORIZONS],
+        })
+    dates = sorted(set.intersection(*(set(rows) for rows in history.values()))) if history else []
+    standings = []
+    for strategy in presented:
+        sid = strategy["strategy_id"]
+        if sid not in history or not dates:
+            continue
+        stats = _horizon_summary(5, [history[sid][day] for day in dates])
+        standings.append({
+            "strategy_id": sid, "strategy_key": strategy["strategy_key"], "name": strategy["name"],
+            "periods": stats["completed"],
+            **{key: stats[key] for key in ("wins", "win_rate", "avg_basket_return", "avg_benchmark_return",
+                                            "avg_excess_return", "worst_excess_return")},
+        })
+    standings.sort(key=lambda row: (-row["avg_excess_return"], row["strategy_id"]))
+    names = {item["strategy_id"]: item["name"] for item in presented}
+    pairs = []
+    for left, right in combinations(sorted(profiles), 2):
+        a, b = profiles[left], profiles[right]
+        shared, union = a & b, a | b
+        pairs.append({
+            "left_strategy_id": left, "left_name": names[left], "right_strategy_id": right, "right_name": names[right],
+            "left_count": len(a), "right_count": len(b), "shared_count": len(shared),
+            "jaccard": round(len(shared)/len(union), 4) if union else 0.0,
+            "shared_symbols": sorted(shared)[:15],
+        })
+    return {
+        "as_of_trade_date": as_of, "disclaimer": DISCLAIMER, "strategies": presented,
+        "common_window": {
+            "horizon": 5, "strategy_ids": sorted(history), "common_dates_count": len(dates),
+            "first_trade_date": dates[0] if dates else None, "last_trade_date": dates[-1] if dates else None,
+            "standings": standings,
+            "series": [{"trade_date": day, "excess_by_strategy": {
+                str(sid): history[sid][day]["evaluations"][5]["excess_return"] for sid in sorted(history)
+            }} for day in dates],
+        },
+        "overlap": {"trade_date": as_of, "pairs": pairs},
+    }
+
+
+def _comparison_method(config: dict[str, Any]) -> str:
+    if uses_model_quality(config):
+        return "模型排名叠加重大利空与高负债亏损排雷，每10日更新，单行业最多4只（未验证）"
+    if uses_layered_score(config):
+        return "行业、基本面、预期差、时机、事件五层加权，每10日更新（未验证）"
+    if uses_model_rank(config):
+        return "7项量价反转特征 LightGBM 排序，每10日换仓，无行业上限"
+    return "估值、动量、流动性与低波动等因子排序，按配置约束筛选（未验证）"
+
+
+def _comparison_profile(run: dict[str, Any], picks: list[dict[str, Any]]) -> dict[str, Any]:
+    count = len(picks)
+    industries = Counter(item.get("industry") or "未分类" for item in picks)
+    caps = Counter(item.get("market_cap_bucket") for item in picks)
+    def median_scaled(key: str, divisor: float) -> float | None:
+        values = [_finite(item.get(key)) for item in picks]
+        finite = [value / divisor for value in values if value is not None]
+        return median(finite) if finite else None
+    since = since_selection(run, [item["symbol"] for item in picks],
+                            [item["symbol"] for item in repository.eligible_score_pool(run["run_id"])])
+    return {
+        "trade_date": run["target_trade_date"], "pick_count": count,
+        "max_industry_share": max(industries.values(), default=0)/count if count else 0.0,
+        "top_industries": [{"industry": name, "count": n, "share": n/count}
+                           for name, n in sorted(industries.items(), key=lambda item: (-item[1], item[0]))[:3]],
+        "cap_distribution": {key: caps[key] for key in ("small", "mid", "large")},
+        "median_total_mv_yi": median_scaled("total_mv", 10000.0),
+        "median_avg_amount_wan": median_scaled("avg_amount_20", 10.0),
+        "since_selection": {
+            "entry_date": since.get("entry_trade_date"), "as_of_date": since.get("as_of"),
+            **{key: since.get(key) for key in ("basket_return", "benchmark_return", "excess_return")},
+        } if since else None,
     }
 
 
@@ -955,6 +1102,7 @@ _EXCLUSION_TEXT = {
     "liquidity_low": "成交太少",
     "required_factor_missing": "缺少附加因子数据",
     "model_rank_missing": "当天没有模型排名（北交所、上市不满约 120 个交易日或当天无成交）",
+    "quality_risk_veto": "命中重大利空或最新已披露财报高负债亏损排雷（未验证挑战者）",
     "layered_score_missing": "分层打分里被排除或没有打分（排雷、破位、成交不足、上市太短等）",
     "not_in_current_catalog": "已不在本期股票名单",
 }
@@ -1258,6 +1406,7 @@ def method_view(config: dict[str, Any]) -> dict[str, Any]:
             f"剔除近 20 个交易日日均成交额低于 {min_amount_wan:,.0f} 万元的股票",
             *(["剔除亏损（市盈率为负）或净资产为负的股票"] if _requires_valuation(config) else []),
             *(["只在有模型排名的沪深股票里挑（北交所和上市不满约 120 个交易日的不参与）"] if uses_model_rank(config) else []),
+            *(["仅观察有模型分值且未命中重大利空或高负债亏损排雷的股票（未验证）"] if uses_model_quality(config) else []),
             *(["只在分层打分没有排除的股票里挑（排雷、破位、阴跌、成交不足等被排除的不参与）"] if uses_layered_score(config) else []),
             "剔除当天停牌、近 20 个交易日行情或复权数据不全的股票",
         ],
@@ -1275,6 +1424,7 @@ def method_view(config: dict[str, Any]) -> dict[str, Any]:
             "页面上的维度分数表示这只股票超过了百分之多少的合格股票，100 分就是这一项最好。"
             + (MODEL_RANK_NOTE if uses_model_rank(config) else "")
             + (LAYERED_NOTE if uses_layered_score(config) else "")
+            + (MODEL_QUALITY_NOTE if uses_model_quality(config) else "")
         ),
         "selection": selection_rules,
         "evaluation": [
@@ -1358,6 +1508,7 @@ def _strategy_brief(strategy: dict[str, Any]) -> dict[str, Any]:
         "version": strategy.get("version"),
         "lifecycle_state": strategy.get("lifecycle_state"),
         "is_official": bool(strategy.get("is_official")),
+        "validation_status": "validated" if strategy.get("strategy_key") == "model-rank-30" else "unvalidated",
     }
 
 

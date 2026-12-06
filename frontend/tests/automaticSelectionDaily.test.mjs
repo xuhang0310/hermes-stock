@@ -77,9 +77,9 @@ const setupMatch = pageSource.match(/<script setup lang="ts">([\s\S]*?)<\/script
 assert.ok(setupMatch, 'AutomaticSelectionView script setup should be present')
 const harnessExposure = `
 ;(globalThis as Record<string, unknown>).__dailyHarness = {
-  loadDaily, loadTrack, selectDate, openDate, refresh, dispatchRun, selectTab,
+  loadDaily, loadTrack, loadComparison, selectDate, openDate, switchToStrategyToday, refresh, dispatchRun, selectTab,
   openDetail, closeDetail, addToWatchlist, askStock, watchLabel, periodCells,
-  activeTab, daily, track, loading, error, notice, detailSymbol, detailPick, watchlistState,
+  activeTab, daily, track, comparison, compareLoading, compareError, loading, error, notice, detailSymbol, detailPick, watchlistState,
   tabs, canDispatch, canSeeAdvanced, trackLine, trackBars, picks,
   loadStrategies, selectStrategy, strategies, strategyOptions, strategyId, currentStrategyId,
 }
@@ -98,7 +98,7 @@ function createHarness({ permissions = ['data:read'], api: apiOverrides = {} } =
   const ref = (value) => ({ value })
   const computed = (getter) => Object.defineProperty({}, 'value', { get: getter })
   const emitted = []
-  const calls = { daily: [], track: 0, watchlist: [], dispatch: 0 }
+  const calls = { daily: [], track: 0, compare: [], watchlist: [], dispatch: 0 }
   const api = {
     automaticSelectionDaily: async (tradeDate, strategyId) => {
       calls.daily.push(tradeDate)
@@ -109,6 +109,16 @@ function createHarness({ permissions = ['data:read'], api: apiOverrides = {} } =
       calls.track += 1
       calls.trackStrategy = strategyId
       return { strategy: null, periods: [], summary: [], notes: [], disclaimer: '' }
+    },
+    automaticSelectionComparison: async (_limit, tradeDate) => {
+      calls.compare.push(tradeDate ?? null)
+      return {
+        as_of_trade_date: tradeDate || '20261016',
+        disclaimer: '',
+        strategies: [],
+        common_window: { horizon: 5, strategy_ids: [], common_dates_count: 0, first_trade_date: null, last_trade_date: null, standings: [], series: [] },
+        overlap: { trade_date: tradeDate || '20261016', pairs: [] },
+      }
     },
     automaticSelectionDispatch: async () => {
       calls.dispatch += 1
@@ -176,10 +186,10 @@ test('page accessibility: underline tabs with arrow keys and a focus-trapped det
 
 test('tabs and actions follow permissions', () => {
   const viewer = createHarness().harness
-  assert.deepEqual([...viewer.tabs.value.map((tab) => tab.key)], ['today', 'history', 'layered', 'method'])
+  assert.deepEqual([...viewer.tabs.value.map((tab) => tab.key)], ['today', 'compare', 'history', 'layered', 'method'])
   assert.equal(viewer.canDispatch.value, false)
   const admin = createHarness({ permissions: ['all'] }).harness
-  assert.deepEqual([...admin.tabs.value.map((tab) => tab.key)], ['today', 'history', 'layered', 'method', 'advanced'])
+  assert.deepEqual([...admin.tabs.value.map((tab) => tab.key)], ['today', 'compare', 'history', 'layered', 'method', 'advanced'])
   assert.equal(admin.canDispatch.value, false)
   admin.daily.value = dailyPayload('20261016', { can_dispatch: true })
   assert.equal(admin.canDispatch.value, true)
@@ -408,4 +418,53 @@ test('switching strategy clears previous picks even when the next request fails'
   assert.equal(harness.daily.value, null)
   assert.equal(harness.picks.value.length, 0)
   assert.match(harness.error.value, /方案读取失败/)
+})
+
+test('comparison tab loads head-to-head data, ignores stale responses and jumps to a strategy', async () => {
+  const older = deferred()
+  const newer = deferred()
+  const { harness, calls } = createHarness({
+    api: {
+      automaticSelectionComparison: (_limit, tradeDate) =>
+        tradeDate === '20261015' ? older.promise : newer.promise,
+    },
+  })
+  const first = harness.loadComparison(true, '20261015')
+  const second = harness.loadComparison(true, '')
+  newer.resolve({
+    as_of_trade_date: '20261016',
+    disclaimer: '',
+    strategies: [],
+    common_window: { horizon: 5, strategy_ids: [], common_dates_count: 0, first_trade_date: null, last_trade_date: null, standings: [], series: [] },
+    overlap: { trade_date: '20261016', pairs: [] },
+  })
+  await second
+  older.resolve({
+    as_of_trade_date: '20261015',
+    disclaimer: '',
+    strategies: [],
+    common_window: { horizon: 5, strategy_ids: [], common_dates_count: 0, first_trade_date: null, last_trade_date: null, standings: [], series: [] },
+    overlap: { trade_date: '20261015', pairs: [] },
+  })
+  await first
+  assert.equal(harness.comparison.value.as_of_trade_date, '20261016')
+  assert.equal(harness.compareLoading.value, false)
+
+  harness.activeTab.value = 'compare'
+  harness.switchToStrategyToday(2)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(harness.activeTab.value, 'today')
+  assert.equal(harness.strategyId.value, 2)
+  assert.equal(calls.dailyStrategy, 2)
+
+  // R1-F1 回归：选定历史日期进入方案对比后切换方案，由于顶部日期重置为最新日，必须同步重拉最新日对比数据
+  harness.selectDate('20261015')
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  harness.selectTab('compare')
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(harness.comparison.value.as_of_trade_date, '20261015')
+  harness.selectStrategy('1')
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(harness.daily.value.trade_date, '20261016')
+  assert.equal(harness.comparison.value.as_of_trade_date, '20261016')
 })

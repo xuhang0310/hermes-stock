@@ -107,6 +107,18 @@ def automatic_selection_track_record(
         return JSONResponse(status_code=404, content=fail(str(exc), code="not_found"))
 
 
+@router.get("/comparison")
+def automatic_selection_comparison(
+    limit: int = Query(default=60, ge=1, le=250),
+    trade_date: str | None = Query(default=None, pattern=r"^\d{8}$"),
+    _context: AuthContext = Depends(require_permission("data:read")),
+) -> dict:
+    try:
+        return ok(presentation.strategy_comparison(limit=limit, trade_date=trade_date))
+    except LookupError as exc:
+        return JSONResponse(status_code=404, content=fail(str(exc), code="not_found"))
+
+
 @router.get("/strategies")
 def automatic_selection_strategies(
     include_retired: bool = Query(default=True),

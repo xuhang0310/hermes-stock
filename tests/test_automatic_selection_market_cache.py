@@ -102,10 +102,12 @@ class AutomaticSelectionMarketCacheTests(unittest.TestCase):
                 "models", Instrument=Instrument, DailyBar=DailyBar,
                 StockDailyBasic=StockDailyBasic, StockLatestPrice=StockLatestPrice,
                 MarketTradingCalendar=MarketTradingCalendar, StockAdjFactor=StockAdjFactor,
+                Position=SimpleNamespace(), PositionHoldingSnapshot=SimpleNamespace(), WatchlistItem=SimpleNamespace(),
             ),
             "backend.app.market.stock_tools": _module(
                 "stock_tools", _tushare_request=blocked, get_trade_cal=blocked,
                 normalize_a_share_symbol=lambda value: str(value).upper(),
+                is_etf_symbol=lambda value: False,
             ),
             "backend.app.quant.automatic_selection_scoring": _module(
                 "scoring", DEFAULT_STRATEGY_CONFIG={"quality": self.quality},
@@ -116,6 +118,7 @@ class AutomaticSelectionMarketCacheTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("_market_sync_under_test", path)
         self.market = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.market)
+        self.market.sync_held_and_watched_etfs = Mock(return_value={"symbols": 0, "bars_upserted": 0, "adj_upserted": 0})
         self.market.date = FrozenDate
         self.market.time = SimpleNamespace(monotonic=time.monotonic, sleep=Mock())
         self.today = "20260905"

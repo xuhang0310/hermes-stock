@@ -5,7 +5,8 @@ import logging
 import math
 from collections import defaultdict
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 from sqlalchemy import func, select, text
@@ -29,6 +30,7 @@ from backend.app.quant.automatic_selection_presentation import explanation_evide
 from backend.app.quant.automatic_selection_scoring import (
     LAYERED_FEATURE,
     MODEL_RANK_FEATURE,
+    MODEL_QUALITY_FEATURE,
     RESEARCH_LIMITATIONS,
     SCORING_IMPLEMENTATION_VERSION,
     apply_membership_changes,
@@ -44,6 +46,7 @@ from backend.app.quant.automatic_selection_scoring import (
     score_candidates,
     uses_layered_score,
     uses_model_rank,
+    uses_model_quality,
     validate_config,
 )
 from backend.app.quant.tushare_factor_service import (
@@ -86,6 +89,7 @@ def sync_automatic_selection_data() -> dict[str, Any]:
         repository.ensure_default_strategy()
         repository.ensure_model_rank_strategy()
         repository.ensure_layered_strategy()
+        repository.ensure_model_quality_strategy()
         strategies = [
             repository.strategy_to_dict(row)
             for row in repository.active_strategy_models()
@@ -115,7 +119,7 @@ def sync_automatic_selection_data() -> dict[str, Any]:
         if not cache_status.get("ready") and not market_errors:
             market_errors.append("本地行情缓存未通过完整性检查")
         model_input_issue = None
-        if not market_errors and target_trade_date and _any_uses(strategies, uses_model_rank):
+        if not market_errors and target_trade_date and (_any_uses(strategies, uses_model_rank) or _any_uses(strategies, uses_model_quality)):
             from backend.app.shadow.rank_signal import turnover_input_issue
 
             with SessionLocal() as db:
@@ -175,6 +179,7 @@ def run_automatic_selection_cycle(
         repository.ensure_default_strategy()
         repository.ensure_model_rank_strategy()
         repository.ensure_layered_strategy()
+        repository.ensure_model_quality_strategy()
         strategies = [repository.strategy_to_dict(row) for row in repository.active_strategy_models()]
         if not strategies:
             raise RuntimeError("没有启用的正式、挑战者或影子策略")
@@ -206,9 +211,15 @@ def run_automatic_selection_cycle(
                 raise RuntimeError("本日不可变股票目录快照为空，无法执行自动选股")
             factor_ids, config_errors = _collect_factor_requirements(strategies)
             factor_values = _load_target_factor_values(factor_ids, target_trade_date)
-            if _any_uses(strategies, uses_model_rank):
+            if _any_uses(strategies, uses_model_rank) or _any_uses(strategies, uses_model_quality):
                 # 没算出来就是空字典，用模型排名的策略会被质量门禁拦下，其他策略照常
                 factor_values[MODEL_RANK_FEATURE] = _load_model_ranks(target_trade_date)
+            quality_excluded_symbols: set[str] = set()
+            if _any_uses(strategies, uses_model_quality):
+                factor_values[MODEL_QUALITY_FEATURE], quality_excluded_symbols = _load_model_quality_scores(
+                    target_trade_date, [str(item["symbol"]) for item in catalog],
+                    factor_values.get(MODEL_RANK_FEATURE, {}),
+                )
             layered_version: str | None = None
             if _any_uses(strategies, uses_layered_score):
                 # 要在模型排名之后：分层打分的时机层用当天存好的模型信号。没算出来同样是空字典，
@@ -221,11 +232,16 @@ def run_automatic_selection_cycle(
                 expected_history_dates=cache_status.get("expected_history_dates") or [],
                 factor_values=factor_values,
             )
+            for row in rows:
+                if row["symbol"] in quality_excluded_symbols:
+                    row["model_quality_excluded"] = True
             summary.update({
                 "snapshot_rows_inserted": snapshot_count,
                 "catalog_count": len(catalog),
                 "factor_cache": {
-                    "requested": factor_ids + [key for key in (MODEL_RANK_FEATURE, LAYERED_FEATURE) if key in factor_values],
+                    "requested": factor_ids + [key for key in (MODEL_RANK_FEATURE, LAYERED_FEATURE, MODEL_QUALITY_FEATURE) if key in factor_values],
+                    **({"quality_excluded_symbols": sorted(quality_excluded_symbols)}
+                       if MODEL_QUALITY_FEATURE in factor_values else {}),
                     # 分层打分的代码还会改，记下当天用的是哪一版
                     **({"layered_score_version": layered_version} if layered_version else {}),
                     "symbols_by_factor": {key: len(values) for key, values in factor_values.items()},
@@ -400,6 +416,101 @@ def _load_model_ranks(target_trade_date: str) -> dict[str, float]:
     except Exception as exc:  # noqa: BLE001 - 失败只影响用模型排名的策略
         logger.warning("模型排名读取失败 trade_date=%s error=%s", target_trade_date, str(exc)[:200])
         return {}
+
+
+def _load_model_quality_scores(
+    trade_date: str, symbols: Iterable[str], model_ranks: dict[str, float],
+) -> tuple[dict[str, float], set[str]]:
+    """只读本地 PIT 证据；两个辅助数据源分别降级，未验证挑战者不影响旧策略。"""
+    from backend.app.core.models import StockEventSignal, StockFinancialPit
+    from backend.app.market.event_signal_sync import VETO_POLARITY
+
+    symbols = sorted(set(symbols))
+    scores = {symbol: float(model_ranks[symbol]) for symbol in symbols
+              if _finite_float(model_ranks.get(symbol)) is not None}
+    model_path = Path(__file__).with_name("rank_model_v2.json")
+    if model_path.is_file():
+        try:
+            inferred = _infer_model_quality_ranks(trade_date, model_path)
+            if inferred:
+                scores = {symbol: value for symbol, value in inferred.items() if symbol in symbols}
+        except Exception:
+            logger.warning("模型优选推理不可用，沿用当日模型排名", exc_info=True)
+    excluded: set[str] = set()
+    since = (datetime.strptime(trade_date, "%Y%m%d") - timedelta(days=30)).strftime("%Y%m%d")
+    try:
+        event_excluded: set[str] = set()
+        with SessionLocal() as db:
+            for batch in _chunks(symbols, 500):
+                event_excluded.update(db.scalars(select(StockEventSignal.symbol).where(
+                    StockEventSignal.symbol.in_(batch), StockEventSignal.ann_date >= since,
+                    StockEventSignal.ann_date <= trade_date, StockEventSignal.polarity == VETO_POLARITY,
+                )).all())
+        excluded.update(event_excluded)
+    except Exception:
+        logger.warning("模型优选公告排雷数据暂不可用")
+    try:
+        financial_excluded: set[str] = set()
+        with SessionLocal() as db:
+            for batch in _chunks(symbols, 500):
+                latest: dict[str, Any] = {}
+                for record in db.scalars(select(StockFinancialPit).where(
+                    StockFinancialPit.symbol.in_(batch), StockFinancialPit.ann_date <= trade_date,
+                ).order_by(StockFinancialPit.end_date.desc(), StockFinancialPit.ann_date.desc())).all():
+                    latest.setdefault(record.symbol, record)
+                financial_excluded.update(symbol for symbol, rec in latest.items()
+                                if rec.debt_to_assets is not None and rec.debt_to_assets > 85.0
+                                and rec.roe is not None and rec.roe < 0)
+        excluded.update(financial_excluded)
+    except Exception:
+        logger.warning("模型优选 PIT 财报排雷数据暂不可用")
+    return {symbol: value for symbol, value in scores.items() if symbol not in excluded}, excluded
+
+
+def _infer_model_quality_ranks(trade_date: str, path: Path) -> dict[str, float]:
+    """复用线上量价面板与树推理，附加本地已披露财报；缺失特征保留 NaN。"""
+    import numpy as np
+    from backend.app.core.models import StockFinancialPit
+    from backend.app.quant.tree_model import load_model
+    from backend.app.shadow.rank_signal import _live_panel, ranks_from_panel
+
+    model = load_model(path)
+    if model is None:
+        return {}
+    with SessionLocal() as db:
+        panel = _live_panel(db, trade_date)
+        if panel is None:
+            return {}
+        if "limit_hits_20" in model.get("names", []) and ("stk_limit", "up_limit") not in panel._arrays:
+            # 线上缺少 stk_limit 源；按历史板块日期和 ST 状态补齐特征所需涨停价。
+            pre_close = np.asarray(panel.field("daily", "pre_close"), dtype=np.float64)
+            star = np.array([code.startswith(("688", "689")) for code in panel.codes])
+            growth = np.array([code.startswith(("300", "301")) for code in panel.codes])
+            growth_20 = (np.asarray(panel.dates)[:, None] >= "20200824") & growth
+            ratio = np.where(panel.st, 0.05, np.where(star | growth_20, 0.20, 0.10))
+            valid = np.isfinite(pre_close) & (pre_close > 0)
+            up_limit = np.full(pre_close.shape, np.nan, dtype=np.float32)
+            up_limit[valid] = np.floor(
+                pre_close[valid] * (1.0 + ratio[valid]) * 100.0 + 0.5 + 1e-9
+            ) / 100.0
+            panel._arrays[("stk_limit", "up_limit")] = up_limit
+        # 推理只用最后一行；先按报告期、再按披露日取最新记录，旧期迟报不覆盖新期。
+        latest: dict[str, Any] = {}
+        for batch in _chunks(panel.codes, 500):
+            for record in db.scalars(select(StockFinancialPit).where(
+                StockFinancialPit.symbol.in_(batch), StockFinancialPit.ann_date <= trade_date,
+            ).order_by(StockFinancialPit.end_date.desc(), StockFinancialPit.ann_date.desc())).all():
+                latest.setdefault(record.symbol, record)
+        for name, attr in (("roe", "roe"), ("grossprofit_margin", "grossprofit_margin"),
+                           ("debt_to_assets", "debt_to_assets"), ("ocf_yoy", "ocf_yoy"),
+                           ("profit_accel", "profit_yoy_accel")):
+            values = np.full((len(panel.dates), len(panel.codes)), np.nan, dtype=np.float32)
+            for j, symbol in enumerate(panel.codes):
+                value = _finite_float(getattr(latest.get(symbol), attr, None))
+                if value is not None:
+                    values[-1, j] = value
+            panel._arrays[("fina_pit", name)] = values
+    return ranks_from_panel(panel, model)
 
 
 def _explain_completed_runs(result: dict[str, Any]) -> None:

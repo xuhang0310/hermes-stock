@@ -20,6 +20,8 @@ MODEL_RANK_STRATEGY_KEY = "model-rank-30"
 # 加入 layered_swing 不改变任何已有配置的结果，所以没有升版本
 SCORING_IMPLEMENTATION_VERSION = "forward-selection-v5"
 MODEL_RANK_FEATURE = "model_rank"
+MODEL_QUALITY_STRATEGY_KEY = "model-quality-30"
+MODEL_QUALITY_FEATURE = "model_quality"
 LAYERED_STRATEGY_KEY = "layered-swing-30"
 # 量化选股（L1–L7）波段档的总分，被它的排雷和否决排除的股票没有分，见 docs/quant-selection.md
 LAYERED_FEATURE = "layered_swing"
@@ -80,6 +82,11 @@ LAYERED_STRATEGY_CONFIG: dict[str, Any] = {
     **copy.deepcopy(MODEL_RANK_STRATEGY_CONFIG),
     "feature_weights": {LAYERED_FEATURE: 1.0},
 }
+MODEL_QUALITY_STRATEGY_CONFIG: dict[str, Any] = {
+    **copy.deepcopy(MODEL_RANK_STRATEGY_CONFIG),
+    "feature_weights": {MODEL_QUALITY_FEATURE: 1.0},
+    "constraints": {"max_per_industry": 4, "max_per_market_cap_bucket": 0},
+}
 OPTIONAL_CONFIG_KEYS = {"rebalance"}
 
 _ST_NAME_RE = re.compile(r"^(?:S\*ST|\*ST|SST|ST)", re.IGNORECASE)
@@ -91,6 +98,7 @@ _BASE_FEATURES = {
     "liquidity_20",
     "low_volatility_20",
     MODEL_RANK_FEATURE,
+    MODEL_QUALITY_FEATURE,
     LAYERED_FEATURE,
 }
 
@@ -248,6 +256,10 @@ def uses_model_rank(config: dict[str, Any]) -> bool:
     return abs(float((config.get("feature_weights") or {}).get(MODEL_RANK_FEATURE) or 0.0)) > 1e-12
 
 
+def uses_model_quality(config: dict[str, Any]) -> bool:
+    return abs(float((config.get("feature_weights") or {}).get(MODEL_QUALITY_FEATURE) or 0.0)) > 1e-12
+
+
 def uses_layered_score(config: dict[str, Any]) -> bool:
     return abs(float((config.get("feature_weights") or {}).get(LAYERED_FEATURE) or 0.0)) > 1e-12
 
@@ -256,7 +268,7 @@ def _requires_valuation(config: dict[str, Any]) -> bool:
     """纯模型排名的策略不剔除亏损股（回测没有剔除），分层打分自己在基本面层处理亏损；其余策略照旧。"""
     weights = config.get("feature_weights") or {}
     uses_value = any(abs(float(weights.get(key) or 0.0)) > 1e-12 for key in _VALUE_FEATURES)
-    return uses_value or not (uses_model_rank(config) or uses_layered_score(config))
+    return uses_value or not (uses_model_rank(config) or uses_layered_score(config) or uses_model_quality(config))
 
 
 def rebalance_state(
@@ -292,6 +304,7 @@ def build_candidates(
     config: dict[str, Any],
     *,
     target_trade_date: str,
+    quality_excluded_symbols: Iterable[str] = (),
 ) -> list[dict[str, Any]]:
     config = validate_config(config)
     target = datetime.strptime(target_trade_date, "%Y%m%d").date()
@@ -302,6 +315,8 @@ def build_candidates(
     factor_ids = required_tushare_factors(config)
     require_valuation = _requires_valuation(config)
     model_rank_required = uses_model_rank(config)
+    quality_required = uses_model_quality(config)
+    quality_excluded = set(quality_excluded_symbols)
     layered_required = uses_layered_score(config)
     candidates: list[dict[str, Any]] = []
 
@@ -420,6 +435,14 @@ def build_candidates(
                 exclusions.append("model_rank_missing")
             else:
                 factor_values[MODEL_RANK_FEATURE] = model_rank
+        if quality_required:
+            quality_score = _finite(supplied_factors.get(MODEL_QUALITY_FEATURE))
+            if row.get("model_quality_excluded") or symbol in quality_excluded:
+                exclusions.append("quality_risk_veto")
+            elif quality_score is None:
+                exclusions.append("model_rank_missing")
+            else:
+                factor_values[MODEL_QUALITY_FEATURE] = quality_score
         if layered_required:
             layered_score = _finite(supplied_factors.get(LAYERED_FEATURE))
             if layered_score is None:
@@ -527,10 +550,11 @@ def quality_gate(candidates: list[dict[str, Any]], config: dict[str, Any]) -> di
             coverage,
             thresholds.get("min_factor_coverage", 0.0),
         )
-    if uses_model_rank(config):
+    if uses_model_rank(config) or uses_model_quality(config):
         # 分母只算模型覆盖的沪深 A 股；当天信号没算出来时这里会拦住，不会拿空排名选股
         model_pool = [item for item in listed if MODEL_RANK_UNIVERSE_RE.match(str(item.get("symbol") or ""))]
-        ranked = sum(MODEL_RANK_FEATURE in (item.get("factor_values") or {}) for item in model_pool)
+        rank_feature = MODEL_QUALITY_FEATURE if uses_model_quality(config) else MODEL_RANK_FEATURE
+        ranked = sum(rank_feature in (item.get("factor_values") or {}) for item in model_pool)
         metrics["model_rank_count"] = ranked
         metrics["model_rank_coverage"] = ranked / len(model_pool) if model_pool else 0.0
         _require_coverage(failures, "model_rank_coverage", metrics["model_rank_coverage"], MODEL_RANK_MIN_COVERAGE)

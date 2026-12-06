@@ -39,6 +39,7 @@ class AutomaticSelectionOrchestrationTests(unittest.TestCase):
         self.guard = patch.object(Engine, "connect", side_effect=AssertionError("禁止连接数据库"))
         self.guard.start()
         self.addCleanup(self.guard.stop)
+        self.mock(repository, "ensure_model_quality_strategy")
 
     def mock(self, obj, name, **kwargs):
         replacement = patch.object(obj, name, **kwargs)

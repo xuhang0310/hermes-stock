@@ -26,6 +26,8 @@ from backend.app.quant.automatic_selection_scoring import (
     LAYERED_STRATEGY_KEY,
     MODEL_RANK_STRATEGY_CONFIG,
     MODEL_RANK_STRATEGY_KEY,
+    MODEL_QUALITY_STRATEGY_CONFIG,
+    MODEL_QUALITY_STRATEGY_KEY,
     DEFAULT_STRATEGY_CONFIG,
     canonical_json,
     config_hash,
@@ -114,6 +116,15 @@ def ensure_layered_strategy() -> dict[str, Any] | None:
         LAYERED_STRATEGY_CONFIG,
         name="分层打分前 30（挑战者，未验证）",
         note="系统幂等创建分层打分挑战者 v1：权重是人定的、没有回测，和模型排名前 30 用同一套规则并排记成绩",
+    )
+
+
+def ensure_model_quality_strategy() -> dict[str, Any] | None:
+    """幂等登记行业分散与排雷挑战者；未验证，不改变默认展示或人工停用状态。"""
+    return _ensure_challenger(
+        MODEL_QUALITY_STRATEGY_KEY, MODEL_QUALITY_STRATEGY_CONFIG,
+        name="模型优选前 30（行业分散+排雷挑战者，未验证）",
+        note="系统幂等创建模型优选挑战者：行业分散与排雷，未验证，仅并排观察",
     )
 
 
@@ -1181,6 +1192,23 @@ def strategy_run_index(strategy_id: int, *, limit: int = 60) -> list[dict[str, A
         seen.add(trade_date)
         index.append({"run_id": run_id, "trade_date": trade_date, "status": status})
     return index
+
+
+def comparison_run_index(strategy_ids: list[int]) -> dict[int, dict[str, str]]:
+    """横评目标日索引：只读未被修订替代的已完成运行，不受历史评估窗口截断。"""
+    with SessionLocal() as db:
+        rows = db.execute(
+            select(AutomaticSelectionRun.strategy_id, AutomaticSelectionRun.target_trade_date,
+                   AutomaticSelectionRun.run_id)
+            .where(AutomaticSelectionRun.strategy_id.in_(strategy_ids),
+                   AutomaticSelectionRun.status == "completed", _not_superseded_run())
+            .order_by(*_latest_run_order())
+        ).all()
+    result: dict[int, dict[str, str]] = {sid: {} for sid in strategy_ids}
+    for sid, day, rid in rows:
+        if day:
+            result[sid].setdefault(day, rid)
+    return result
 
 
 def eligible_score_pool(run_id: str) -> list[dict[str, Any]]:

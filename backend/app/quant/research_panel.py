@@ -8,9 +8,12 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import os
 import re
+from collections import defaultdict
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -25,6 +28,8 @@ FIELDS: dict[str, tuple[str, ...]] = {
 }
 MIN_LISTED_BARS = 120
 _STEP_RANGE = (0.1, 10.0)
+PIT_FIELDS = {"fina_pit": ("roe", "grossprofit_margin", "debt_to_assets", "ocf_yoy", "profit_accel"),
+              "forecast_pit": ("bad_shock",)}
 
 
 def _read_day(path: Path) -> tuple[list[str], list[list[str]]]:
@@ -41,17 +46,22 @@ def _save_atomic(path: Path, array: np.ndarray) -> None:
     os.replace(tmp, path)
 
 
-def build_cache(out: Path) -> Path:
+def build_cache(out: Path, *, end: str | None = None) -> Path:
     """把按日文件拼成矩阵。只重建文件数变了的数据集，所以可以边下载边用，下完再跑一次就补齐。"""
     cache = out / "_cache"
+    if end is not None:
+        cache /= f"panel_until_{end}"
     cache.mkdir(parents=True, exist_ok=True)
-    day_files = sorted((out / "daily").glob("*.tsv.gz"))
+    files = {dataset: sorted(path for path in (out / dataset).glob("*.tsv.gz")
+                             if end is None or path.name[:8] <= end) for dataset in FIELDS}
+    day_files = files["daily"]
     dates = [path.name[:8] for path in day_files]
     manifest = cache / "manifest.json"
     saved = json.loads(manifest.read_text()) if manifest.exists() else {}
-    counts = {dataset: len(list((out / dataset).glob("*.tsv.gz"))) for dataset in FIELDS}
+    counts = {dataset: len(paths) for dataset, paths in files.items()}
     same_days = saved.get("dates") == dates
     if same_days and saved.get("counts") == counts:
+        _build_pit_cache(out, cache, dates, saved["codes"], end=end)
         return cache
 
     if same_days:
@@ -68,7 +78,7 @@ def build_cache(out: Path) -> Path:
         if same_days and saved.get("counts", {}).get(dataset) == counts[dataset]:
             continue
         arrays = {name: np.full((len(dates), len(codes)), np.nan, dtype=np.float32) for name in names}
-        for path in sorted((out / dataset).glob("*.tsv.gz")):
+        for path in files[dataset]:
             i = row_of.get(path.name[:8])
             if i is None:
                 continue
@@ -87,7 +97,108 @@ def build_cache(out: Path) -> Path:
     tmp = manifest.with_name(manifest.name + ".tmp")
     tmp.write_text(json.dumps({"dates": dates, "codes": codes, "counts": counts}))
     os.replace(tmp, manifest)
+    _build_pit_cache(out, cache, dates, codes, end=end)
     return cache
+
+
+def _number(value: object) -> float:
+    try:
+        number = float(value)
+        return number if np.isfinite(number) else float("nan")
+    except (ValueError, TypeError):
+        return float("nan")
+
+
+def financial_pit_arrays(dates: list[str], codes: list[str], records: list[dict]) -> dict[str, np.ndarray]:
+    """按披露时间推进，最新报告按 (end_date, ann_date) 选择；缺数据保持 NaN。"""
+    arrays = {name: np.full((len(dates), len(codes)), np.nan, dtype=np.float32) for name in PIT_FIELDS["fina_pit"]}
+    if not dates:
+        return arrays
+    by_symbol: dict[str, list[dict]] = defaultdict(list)
+    for record in records:
+        if record.get("ann_date") and record.get("end_date") and record["ann_date"] <= dates[-1]:
+            by_symbol[record.get("ts_code", record.get("symbol"))].append(record)
+    date_array = np.array(dates)
+    for j, code in enumerate(codes):
+        disclosed: dict[str, dict] = {}
+        events = sorted(by_symbol[code], key=lambda item: (item["ann_date"], item["end_date"]))
+        for k, record in enumerate(events):
+            ann = record["ann_date"]
+            # Acceleration is fixed using only the older reports disclosed by this announcement.
+            prior_ends = [period for period in disclosed if period < record["end_date"]]
+            prior = disclosed[max(prior_ends)] if prior_ends else {}
+            def growth(item: dict) -> float:
+                q = _number(item.get("q_profit_yoy"))
+                return q if np.isfinite(q) else _number(item.get("netprofit_yoy"))
+            current = {**record, "profit_accel": growth(record)-growth(prior)}
+            disclosed[record["end_date"]] = current
+            latest = disclosed[max(disclosed)]
+            begin = int(np.searchsorted(date_array, ann))
+            finish = int(np.searchsorted(date_array, events[k+1]["ann_date"])) if k+1 < len(events) else len(dates)
+            for name in arrays:
+                arrays[name][begin:finish, j] = _number(latest.get(name))
+    return arrays
+
+
+def forecast_pit_array(dates: list[str], codes: list[str], records: list[dict]) -> np.ndarray:
+    """最新已披露预告的首亏/续亏状态，只在其披露后 90 个日历日内有效。"""
+    result = np.full((len(dates), len(codes)), np.nan, dtype=np.float32)
+    if not dates:
+        return result
+    by_symbol: dict[str, list[dict]] = defaultdict(list)
+    for record in records:
+        if record.get("ann_date") and record.get("end_date") and record["ann_date"] <= dates[-1]:
+            by_symbol[record.get("ts_code", record.get("symbol"))].append(record)
+    day_array = np.array(dates)
+    for j, code in enumerate(codes):
+        latest = None
+        events = sorted(by_symbol[code], key=lambda item: (item["ann_date"], item["end_date"]))
+        for k, record in enumerate(events):
+            if latest is None or (record["end_date"], record["ann_date"]) >= (latest["end_date"], latest["ann_date"]):
+                latest = record
+            begin = int(np.searchsorted(day_array, record["ann_date"]))
+            finish = int(np.searchsorted(day_array, events[k+1]["ann_date"])) if k+1 < len(events) else len(dates)
+            result[begin:finish, j] = 0.0
+            if latest.get("type") in {"首亏", "续亏"}:
+                expires = (datetime.strptime(latest["ann_date"], "%Y%m%d") + timedelta(days=90)).strftime("%Y%m%d")
+                expiry_row = int(np.searchsorted(day_array, expires, side="right"))
+                result[begin:min(finish, expiry_row), j] = 1.0
+    return result
+
+
+def _build_pit_cache(out: Path, cache: Path, dates: list[str], codes: list[str], *, end: str | None) -> None:
+    """季频文件可被补齐或修订；按文件大小、mtime 和面板轴失效，不能只数文件。"""
+    sources = {key: sorted((out / key).glob("*.tsv.gz")) for key in ("fina_indicator_vip", "forecast_vip")}
+    signature = {"version": 2, "dates": dates, "codes": codes, "end": end,
+                 "files": {key: [(p.name, p.stat().st_size, p.stat().st_mtime_ns) for p in paths]
+                           for key, paths in sources.items()}}
+    manifest = cache / "pit_manifest.json"
+    encoded = json.dumps(signature, sort_keys=True)
+    if manifest.exists() and manifest.read_text(encoding="utf-8") == encoded:
+        return
+    generation = cache / ("pit_" + hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16])
+    generation.mkdir(parents=True, exist_ok=True)
+    def read_records(key: str) -> list[dict]:
+        records = []
+        for path in sources[key]:
+            # Financial periods later than the cutoff cannot yet be disclosed. Forecasts can.
+            if key == "fina_indicator_vip" and end and path.name[:8].isdigit() and path.name[:8] > end:
+                continue
+            header, rows = _read_day(path)
+            for row in rows:
+                rec = dict(zip(header, row))
+                ann = rec.get("ann_date", "")
+                if re.fullmatch(r"\d{8}", ann) and (end is None or ann <= end):
+                    records.append(rec)
+        return records
+    financial = financial_pit_arrays(dates, codes, read_records("fina_indicator_vip"))
+    for name, values in financial.items():
+        _save_atomic(generation / f"fina_pit.{name}.npy", values)
+    del financial
+    _save_atomic(generation / "forecast_pit.bad_shock.npy", forecast_pit_array(dates, codes, read_records("forecast_vip")))
+    tmp = manifest.with_suffix(".tmp")
+    tmp.write_text(encoded, encoding="utf-8")
+    os.replace(tmp, manifest)
 
 
 def st_matrix(out: Path, dates: list[str], codes: list[str]) -> np.ndarray:
@@ -121,25 +232,29 @@ class Panel:
         self._arrays = arrays
         self._st = st if st is not None else np.zeros((len(dates), len(codes)), dtype=bool)
         self._cache_dir: Path | None = None
+        self._pit_cache_dir: Path | None = None
         self._derived: dict[str, np.ndarray] = {}
 
     @classmethod
     def open(cls, out: Path, *, end: str | None = None) -> "Panel":
         """end 之后的行直接不读：开发阶段从物理上碰不到验证数据，内存也省一半。"""
-        cache = build_cache(out)
+        cache = build_cache(out, end=end)
         manifest = json.loads((cache / "manifest.json").read_text())
         dates = [day for day in manifest["dates"] if end is None or day <= end]
         panel = cls(dates, manifest["codes"], {})
         panel._cache_dir = cache
+        signature = (cache / "pit_manifest.json").read_text(encoding="utf-8")
+        panel._pit_cache_dir = cache / ("pit_" + hashlib.sha256(signature.encode("utf-8")).hexdigest()[:16])
         panel._st = st_matrix(out, dates, panel.codes)
         return panel
 
     def field(self, dataset: str, name: str) -> np.ndarray:
         key = (dataset, name)
         if key not in self._arrays:
-            if self._cache_dir is None:
+            folder = self._pit_cache_dir if dataset in PIT_FIELDS else self._cache_dir
+            if folder is None or (dataset in PIT_FIELDS and not (folder / f"{dataset}.{name}.npy").exists()):
                 return np.full((len(self.dates), len(self.codes)), np.nan, dtype=np.float32)
-            self._arrays[key] = np.load(self._cache_dir / f"{dataset}.{name}.npy", mmap_mode="r")[: len(self.dates)]
+            self._arrays[key] = np.load(folder / f"{dataset}.{name}.npy", mmap_mode="r")[: len(self.dates)]
         return self._arrays[key]
 
     @property

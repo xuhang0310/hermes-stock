@@ -96,6 +96,7 @@ import type {
   TushareFactorSyncResult,
   FactorCompositeResult,
   AutomaticSelectionCandidate,
+  AutomaticSelectionComparison,
   AutomaticSelectionDaily,
   AutomaticSelectionDispatchResult,
   AutomaticSelectionEvaluation,
@@ -867,6 +868,13 @@ export const api = {
     request<ApiEnvelope<AutomaticSelectionTrackRecord>>(
       `/api/automatic-selection/track-record?limit=${limit}${strategyId ? `&strategy_id=${strategyId}` : ''}`
     ).then((res) => res.data),
+  automaticSelectionComparison: (limit = 60, tradeDate?: string | null) => {
+    const query = new URLSearchParams({ limit: String(limit) })
+    if (tradeDate) query.set('trade_date', tradeDate)
+    return request<ApiEnvelope<AutomaticSelectionComparison>>(
+      `/api/automatic-selection/comparison?${query.toString()}`
+    ).then((res) => res.data)
+  },
   automaticSelectionOverview: () =>
     request<ApiEnvelope<AutomaticSelectionOverview>>('/api/automatic-selection/overview').then(
       (res) => res.data

@@ -2293,6 +2293,97 @@ export type AutomaticSelectionTrackRecord = {
   disclaimer: string
 }
 
+export type AutomaticSelectionComparisonPortfolioProfile = {
+  trade_date: string
+  pick_count: number
+  max_industry_share: number | null
+  top_industries: Array<{
+    industry: string
+    count: number
+    share: number
+  }>
+  cap_distribution: {
+    small: number
+    mid: number
+    large: number
+  }
+  median_total_mv_yi: number | null
+  median_avg_amount_wan: number | null
+  since_selection: {
+    entry_date?: string | null
+    as_of_date?: string | null
+    basket_return: number | null
+    benchmark_return: number | null
+    excess_return: number | null
+  } | null
+}
+
+export type AutomaticSelectionComparisonStrategy = {
+  strategy_id: number
+  strategy_key: string
+  name: string
+  lifecycle_state: AutomaticSelectionLifecycle
+  is_official: boolean
+  is_default_display: boolean
+  validation_status: 'validated' | 'unvalidated'
+  validation_label: string
+  method_brief: string
+  rebalance_mode: 'periodic' | 'daily'
+  rebalance_every_days: number | null
+  max_per_industry: number
+  latest_trade_date: string | null
+  completed_runs: number
+  portfolio_profile: AutomaticSelectionComparisonPortfolioProfile | null
+  horizons: AutomaticSelectionHorizonSummary[]
+}
+
+export type AutomaticSelectionCommonStanding = {
+  strategy_id: number
+  strategy_key: string
+  name: string
+  periods: number
+  wins: number
+  win_rate: number | null
+  avg_basket_return: number | null
+  avg_benchmark_return: number | null
+  avg_excess_return: number | null
+  worst_excess_return: number | null
+}
+
+export type AutomaticSelectionOverlapPair = {
+  left_strategy_id: number
+  left_name: string
+  right_strategy_id: number
+  right_name: string
+  left_count: number
+  right_count: number
+  shared_count: number
+  jaccard: number
+  shared_symbols: string[]
+}
+
+export type AutomaticSelectionComparison = {
+  as_of_trade_date: string | null
+  disclaimer: string
+  strategies: AutomaticSelectionComparisonStrategy[]
+  common_window: {
+    horizon: number
+    strategy_ids: number[]
+    common_dates_count: number
+    first_trade_date: string | null
+    last_trade_date: string | null
+    standings: AutomaticSelectionCommonStanding[]
+    series: Array<{
+      trade_date: string
+      excess_by_strategy: Record<string, number | null>
+    }>
+  }
+  overlap: {
+    trade_date: string | null
+    pairs: AutomaticSelectionOverlapPair[]
+  }
+}
+
 // 运营后台（oc-console）只读视图类型
 export type OpsConsoleUser = {
   id: number

@@ -23,20 +23,23 @@ import pandas as pd
 from backend.app.quant import research_models as rm
 from backend.app.quant import research_selection as rs
 from backend.app.quant.research_features import DEV_END, DEV_START, compute_all, forward_return
-from backend.app.quant.research_panel import Panel
+from backend.app.quant.research_panel import Panel, _read_day
 
 
 def panel_regime_caps(
     panel: Panel,
     *,
+    hs300_closes: np.ndarray | None = None,
+    zz1000_closes: np.ndarray | None = None,
     attack_breadth: float = 0.50,
     defense_breadth: float = 0.25,
     caps: tuple[float, float, float] = (0.90, 0.60, 0.30),
 ) -> np.ndarray:
     """向量化计算历史每日 L1 建议总仓位上限（0.90 / 0.60 / 0.30），严格只用当日及过去数据。"""
     close_df = pd.DataFrame(np.asarray(panel.adj_close_filled, dtype=np.float64))
-    ma20 = close_df.rolling(20, min_periods=15).mean().to_numpy()
-    ma60 = close_df.rolling(60, min_periods=45).mean().to_numpy()
+    aligned = hs300_closes is not None or zz1000_closes is not None
+    ma20 = close_df.rolling(20, min_periods=20 if aligned else 15).mean().to_numpy()
+    ma60 = close_df.rolling(60, min_periods=60 if aligned else 45).mean().to_numpy()
     close_arr = close_df.to_numpy()
     univ = panel.universe
 
@@ -49,6 +52,29 @@ def panel_regime_caps(
     amt_raw = np.asarray(panel.field("daily", "amount"), dtype=np.float64)
     total_amt = pd.Series(np.nansum(np.where(univ, amt_raw, np.nan), axis=1))
     vol_pct = total_amt.rolling(120, min_periods=10).rank(pct=True).fillna(0.50).to_numpy()
+
+    if aligned:
+        from backend.app.quant.market_regime import classify_index_trend, evaluate_regime_metrics
+
+        # 与线上经验分位相同：相同成交额计入 <= 当前值，不取并列平均秩。
+        vol_pct = total_amt.where(total_amt > 0).rolling(120, min_periods=5).apply(
+            lambda values: float(np.mean(values[np.isfinite(values)] <= values[-1])), raw=True,
+        ).fillna(0.50).to_numpy()
+        series = []
+        for values in (hs300_closes, zz1000_closes):
+            if values is not None and np.asarray(values).shape != (len(panel.dates),):
+                raise ValueError("指数收盘序列必须与 panel.dates 对齐")
+            series.append(np.asarray(values, dtype=float) if values is not None else np.full(len(panel.dates), np.nan))
+        result = np.empty(len(panel.dates))
+        for t, day in enumerate(panel.dates):
+            info = [classify_index_trend(values[:t+1][np.isfinite(values[:t+1]) & (values[:t+1] > 0)][-250:].tolist())
+                    for values in series]
+            result[t] = evaluate_regime_metrics(
+                trade_date=day, breadth_ma20=float(b20[t]), breadth_ma60=float(b60[t]),
+                up_down_ratio=None, total_amount_yi=float(total_amt.iloc[t])/100000,
+                amount_pct_120=float(vol_pct[t]), hs300_info=info[0], zz1000_info=info[1],
+            )["max_position_ratio"]
+        return result
 
     breadth_score = (0.60 * b20 + 0.40 * b60) * 100.0
     regime_score = 0.65 * breadth_score + 0.35 * (vol_pct * 100.0)
@@ -79,7 +105,7 @@ def panel_downtrend_knife_veto(panel: Panel) -> np.ndarray:
 
 
 def apply_veto_to_scores(scores: np.ndarray, veto_mask: np.ndarray) -> np.ndarray:
-    """将一票否决标的的得分置为 NaN，确保换仓时已持有者优先卖出、未持有者绝不买入。"""
+    """将否决标的的得分置为 NaN，使其退出观察名单且不再作为新增成员。"""
     cleaned = np.array(scores, dtype=np.float32, copy=True)
     cleaned[veto_mask] = np.nan
     return cleaned
@@ -98,7 +124,7 @@ def _rebalance_with_cap(
 ) -> tuple[float, float]:
     """次日开盘换仓并执行 L1 总仓位上限控制（处理停牌与一字涨跌停不可成交）。"""
     open_price = panel.adjusted("open")[day]
-    close_fallback = panel.adj_close_filled[day]
+    close_fallback = panel.adj_close_filled[max(0, day-1)]
     traded, locked = panel.traded[day], panel.one_price[day]
     raw_close, pre_close = panel.field("daily", "close")[day], panel.field("daily", "pre_close")[day]
 
@@ -213,64 +239,135 @@ def compare_baseline_vs_layered(
     top_n: int = 30,
     start: str,
     end: str,
+    hs300_closes: np.ndarray | None = None,
+    zz1000_closes: np.ndarray | None = None,
+    strategies: tuple[str, ...] = ("model_30_full", "model_30_l1_cap", "model_30_knife_veto", "model_30_l1_plus_veto"),
 ) -> dict[str, Any]:
     """在完全相同的行情面板与交易成本下，对比纯量价 model-rank-30 与 L1+Veto 分层策略。"""
     eligible = rs.pool(panel, rs.MIN_AMOUNT)
     bench = rs.benchmark_nav(panel, eligible, start, end)
 
     masked_base = np.where(eligible, raw_model_scores, np.nan).astype(np.float32)
-    caps = panel_regime_caps(panel)
+    caps = panel_regime_caps(panel, hs300_closes=hs300_closes, zz1000_closes=zz1000_closes)
     knife_veto = panel_downtrend_knife_veto(panel)
     layered_scores = apply_veto_to_scores(masked_base, knife_veto)
 
     base_summary = rs.evaluate(panel, masked_base, bench, top_n=top_n, start=start, end=end)
 
-    layered_runs = []
-    layered_stress = []
-    avg_positions = []
-    for offset in range(rs.HOLD_DAYS):
-        r_base = simulate_layered(panel, layered_scores, caps, top_n=top_n, start=start, end=end, offset=offset, costs=rs.BASE_COSTS)
-        r_stress = simulate_layered(panel, layered_scores, caps, top_n=top_n, start=start, end=end, offset=offset, costs=rs.STRESS_COSTS)
-        layered_runs.append(rs.metrics(r_base["dates"], r_base["nav"], bench, r_base["sold"]))
-        layered_stress.append(rs.metrics(r_stress["dates"], r_stress["nav"], bench, r_stress["sold"]))
-        avg_positions.append(r_base["avg_position_ratio"])
-
-    layered_summary = rs.summarize(layered_runs, layered_stress)
-    layered_summary["avg_position_ratio"] = float(np.median(avg_positions))
-    layered_summary["drawdown_improvement"] = float(layered_summary["drawdown"] - base_summary["drawdown"])
-    layered_summary["sharpe_delta"] = float(layered_summary["sharpe"] - base_summary["sharpe"])
-
+    results = {"model_30_full": base_summary}
+    variants = {"model_30_l1_cap": (masked_base, caps),
+                "model_30_knife_veto": (layered_scores, np.ones(len(panel.dates))),
+                "model_30_l1_plus_veto": (layered_scores, caps)}
+    for name in strategies:
+        if name == "model_30_full":
+            continue
+        scores, position_caps = variants[name]
+        runs, stress, positions = [], [], []
+        for offset in range(rs.HOLD_DAYS):
+            for costs, destination in ((rs.BASE_COSTS, runs), (rs.STRESS_COSTS, stress)):
+                run = simulate_layered(panel, scores, position_caps, top_n=top_n, start=start, end=end, offset=offset, costs=costs)
+                destination.append(rs.metrics(run["dates"], run["nav"], bench, run["sold"]))
+                if destination is runs:
+                    positions.append(run["avg_position_ratio"])
+        summary = rs.summarize(runs, stress)
+        summary.update({"avg_position_ratio": float(np.median(positions)),
+                        "drawdown_improvement": summary["drawdown"]-base_summary["drawdown"],
+                        "sharpe_delta": summary["sharpe"]-base_summary["sharpe"],
+                        "offsets": runs, "stress_offsets": stress})
+        if "veto" in name and (summary["sharpe"] < base_summary["sharpe"] or summary["excess"] < base_summary["excess"]-.03):
+            summary["note"] = "破位否决与反转模型冲突，不采用"
+        results[name] = summary
     return {
         "window": {"start": start, "end": end, "top_n": top_n},
+        "results": results,
         "baseline_model_rank": base_summary,
-        "layered_l1_veto": layered_summary,
+        "layered_l1_veto": results.get("model_30_l1_plus_veto"),
     }
+
+
+def load_index_series(out: Path, code: str, dates: list[str]) -> np.ndarray:
+    """从分段指数文件对齐日期；不回填未知日期，不使用决策日之后的值。"""
+    closes = {}
+    for path in sorted((out / "index_daily").glob(f"{code}.*.tsv.gz")):
+        # research_data 文件名是 code.start.end；开发阶段不打开全在未来的分段。
+        parts = path.name.split(".")
+        if dates and len(parts) >= 5 and parts[2].isdigit() and parts[2] > dates[-1]:
+            continue
+        header, rows = _read_day(path)
+        for row in rows:
+            item = dict(zip(header, row))
+            day = item.get("trade_date", "")
+            if not dates or day > dates[-1]:
+                continue
+            try:
+                value = float(item.get("close", ""))
+            except ValueError:
+                continue
+            if np.isfinite(value) and value > 0:
+                closes[day] = value
+    return np.array([closes.get(day, np.nan) for day in dates], dtype=float)
+
+
+def stage_criteria(item: dict[str, Any], baseline: dict[str, Any], *, final: bool) -> dict[str, bool]:
+    checks = {"drawdown_improvement": item["drawdown"] >= baseline["drawdown"] + (.04 if final else .05)-1e-12,
+              "sharpe_improvement": item["sharpe"] >= baseline["sharpe"] + (.05 if final else 0)-1e-12}
+    if final:
+        checks["double_cost_excess_positive"] = item["stress_excess"] > 0
+    return checks
+
+
+def _run_stage(out: Path, *, final: bool, winner: str | None = None) -> dict[str, Any]:
+    panel = Panel.open(out, end=None if final else DEV_END)
+    if not panel.dates:
+        raise ValueError("研究目录没有行情数据")
+    end = panel.dates[-1] if final else DEV_END
+    first_year = rs.FIRST_FINAL_YEAR if final else rs.FIRST_DEV_YEAR
+    if not any(day >= f"{first_year}0101" for day in panel.dates):
+        raise ValueError("研究区间没有行情数据")
+    features = compute_all(panel, out, names=list(rm.RANK_MODEL_FEATURES))
+    label = forward_return(panel, rm.HORIZON, last_exit_date=end)
+    raw_scores = rs.model_scores(panel, features, label, first_year=first_year, end=end)
+    names = ("model_30_full", winner) if final else ("model_30_full", "model_30_l1_cap", "model_30_knife_veto", "model_30_l1_plus_veto")
+    report = compare_baseline_vs_layered(
+        panel, raw_scores, start=f"{first_year}0101", end=end, strategies=names,
+        hs300_closes=load_index_series(out, "000300.SH", panel.dates),
+        zz1000_closes=load_index_series(out, "000852.SH", panel.dates),
+    )
+    results = report["results"]
+    checks = {name: stage_criteria(item, results["model_30_full"], final=final)
+              for name, item in results.items() if name != "model_30_full"}
+    passing = [name for name in checks if all(checks[name].values())]
+    chosen = max(passing, key=lambda name: (results[name]["sharpe"], results[name]["drawdown"], name)) if passing else None
+    return {**report, "stage": "final" if final else "dev", "spec_date": "2026-12-06",
+            "criteria": checks, "winner": winner if final else chosen, "passed": bool(passing)}
+
+
+def run_dev(out: Path) -> dict[str, Any]:
+    report = _run_stage(out, final=False)
+    (out / "layered_selection_dev.json").write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+    return report
+
+
+def run_final(out: Path) -> dict[str, Any]:
+    from backend.app.quant.research_selection_v2 import final_reservation
+    with final_reservation(out, "layered_selection") as (dev, target):
+        winner = dev.get("winner")
+        if winner not in {"model_30_l1_cap", "model_30_knife_veto", "model_30_l1_plus_veto"}:
+            raise ValueError("dev 未记录有效胜出方案")
+        report = _run_stage(out, final=True, winner=winner)
+        target.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+    return report
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="L1 仓位刹车 + 分层一票否决离线验证")
     parser.add_argument("stage", choices=("dev", "final"))
     parser.add_argument("--out", required=True, help="研究数据与输出目录")
-    parser.add_argument("--top-n", type=int, default=30)
+    parser.add_argument("--top-n", type=int, default=30, choices=(30,))
     args = parser.parse_args(argv)
 
     out_dir = Path(args.out).expanduser().resolve()
-    from backend.app.quant.research_panel import load_panel
-
-    panel = load_panel(out_dir)
-    features = compute_all(panel, names=rm.RANK_MODEL_FEATURES)
-    label = forward_return(panel, rm.HORIZON)
-
-    if args.stage == "dev":
-        raw_scores = rs.model_scores(panel, features, label, first_year=rs.FIRST_DEV_YEAR, end=DEV_END)
-        start, end = f"{rs.FIRST_DEV_YEAR}0101", DEV_END
-    else:
-        raw_scores = rs.model_scores(panel, features, label, first_year=rs.FIRST_FINAL_YEAR, end=panel.dates[-1])
-        start, end = f"{rs.FIRST_FINAL_YEAR}0101", panel.dates[-1]
-
-    report = compare_baseline_vs_layered(panel, raw_scores, top_n=args.top_n, start=start, end=end)
-    target_path = out_dir / f"layered_selection_{args.stage}.json"
-    target_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    report = run_dev(out_dir) if args.stage == "dev" else run_final(out_dir)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0
 

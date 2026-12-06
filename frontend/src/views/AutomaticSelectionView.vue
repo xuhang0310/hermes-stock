@@ -4,7 +4,10 @@ import { api } from '../api'
 import AutomaticSelectionAudit from '../components/AutomaticSelectionAudit.vue'
 import QuantSelectionView from './QuantSelectionView.vue'
 import type {
+  AutomaticSelectionComparison,
+  AutomaticSelectionComparisonStrategy,
   AutomaticSelectionDaily,
+  AutomaticSelectionHorizonSummary,
   AutomaticSelectionPeriodCell,
   AutomaticSelectionPick,
   AutomaticSelectionStrategy,
@@ -31,17 +34,23 @@ const emit = defineEmits<{
   openCustomScreener: []
 }>()
 
-type TabKey = 'today' | 'history' | 'layered' | 'method' | 'advanced'
+type TabKey = 'today' | 'compare' | 'history' | 'layered' | 'method' | 'advanced'
 type WatchState = 'adding' | 'added' | 'error'
 
-const activeTab = ref<TabKey>(props.initialTab === 'layered' ? 'layered' : 'today')
+const activeTab = ref<TabKey>(
+  props.initialTab === 'layered' ? 'layered' : props.initialTab === 'compare' ? 'compare' : 'today'
+)
 const daily = ref<AutomaticSelectionDaily | null>(null)
 const track = ref<AutomaticSelectionTrackRecord | null>(null)
+const comparison = ref<AutomaticSelectionComparison | null>(null)
+const comparisonRequestedDate = ref('')
 const loading = ref(true)
 const trackLoading = ref(false)
+const compareLoading = ref(false)
 const dispatching = ref(false)
 const error = ref('')
 const trackError = ref('')
+const compareError = ref('')
 const notice = ref('')
 const showExplanation = ref(false)
 const detailSymbol = ref('')
@@ -52,6 +61,7 @@ const strategyId = ref<number | null>(null)
 const strategies = ref<AutomaticSelectionStrategy[]>([])
 let dailySequence = 0
 let trackSequence = 0
+let compareSequence = 0
 let drawerTrigger: HTMLElement | null = null
 let previousBodyOverflow = ''
 
@@ -64,6 +74,7 @@ const canAsk = computed(() => hasPermission('agent:use'))
 
 const tabs = computed<Array<{ key: TabKey; label: string }>>(() => [
   { key: 'today', label: '今日选股' },
+  { key: 'compare', label: '方案对比' },
   { key: 'history', label: '历史战绩' },
   { key: 'layered', label: '分层打分（未验证）' },
   { key: 'method', label: '选股方法' },
@@ -123,6 +134,22 @@ const EMPTY_PERIOD_CELL: AutomaticSelectionPeriodCell = { status: 'missing', sta
 function periodCells(period: AutomaticSelectionTrackRecord['periods'][number]): AutomaticSelectionPeriodCell[] {
   return ['5', '20', '60'].map((key) => period.horizons[key] || EMPTY_PERIOD_CELL)
 }
+
+function horizonOf(
+  item: AutomaticSelectionComparisonStrategy,
+  horizon: number
+): AutomaticSelectionHorizonSummary | null {
+  return item.horizons.find((entry) => entry.horizon === horizon) || null
+}
+
+const unmatureStrategiesNote = computed(() => {
+  const data = comparison.value
+  if (!data || !data.strategies.length) return ''
+  const inWindow = new Set(data.common_window.strategy_ids || [])
+  const skipped = data.strategies.filter((item) => !inWindow.has(item.strategy_id)).map((item) => item.name)
+  if (!skipped.length) return ''
+  return `注：${skipped.join('、')} 尚无已到期的 5 日评估，暂不参与上方共同日期统计，待满 5 个交易日后自动纳入。`
+})
 
 function apiMessage(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason)
@@ -224,6 +251,23 @@ async function loadTrack(force = false) {
   }
 }
 
+async function loadComparison(force = false, tradeDate = '') {
+  if ((comparison.value || compareLoading.value) && !force && comparisonRequestedDate.value === tradeDate) return
+  const sequence = ++compareSequence
+  comparisonRequestedDate.value = tradeDate
+  compareLoading.value = true
+  compareError.value = ''
+  try {
+    const next = await api.automaticSelectionComparison(60, tradeDate || null)
+    if (sequence !== compareSequence) return
+    comparison.value = next
+  } catch (reason) {
+    if (sequence === compareSequence) compareError.value = apiMessage(reason)
+  } finally {
+    if (sequence === compareSequence) compareLoading.value = false
+  }
+}
+
 async function loadStrategies() {
   try {
     strategies.value = await api.automaticSelectionStrategies(false)
@@ -240,13 +284,21 @@ function selectStrategy(value: string) {
   track.value = null
   trackLoading.value = false
   trackError.value = ''
+  compareSequence += 1
+  comparison.value = null
+  comparisonRequestedDate.value = ''
+  compareLoading.value = false
+  compareError.value = ''
   void loadDaily()
   if (activeTab.value === 'history') void loadTrack(true)
+  if (activeTab.value === 'compare') void loadComparison(true, '')
 }
 
 function selectDate(tradeDate: string) {
   const latest = dateOptions.value[0]?.trade_date
-  void loadDaily(tradeDate === latest ? '' : tradeDate)
+  const target = tradeDate === latest ? '' : tradeDate
+  void loadDaily(target)
+  if (activeTab.value === 'compare') void loadComparison(true, target)
 }
 
 function openDate(tradeDate: string) {
@@ -254,11 +306,17 @@ function openDate(tradeDate: string) {
   selectDate(tradeDate)
 }
 
+function switchToStrategyToday(id: number) {
+  activeTab.value = 'today'
+  selectStrategy(String(id))
+}
+
 async function refresh() {
   notice.value = ''
   const current = daily.value && !daily.value.is_latest ? daily.value.trade_date || '' : ''
   await loadDaily(current)
   if (track.value) await loadTrack(true)
+  if (comparison.value || activeTab.value === 'compare') await loadComparison(true, current)
 }
 
 async function dispatchRun() {
@@ -279,6 +337,10 @@ async function dispatchRun() {
 function selectTab(key: TabKey) {
   activeTab.value = key
   if (key === 'history') void loadTrack()
+  if (key === 'compare') {
+    const current = daily.value && !daily.value.is_latest ? daily.value.trade_date || '' : ''
+    void loadComparison(false, current)
+  }
 }
 
 async function handleTabKeydown(event: KeyboardEvent) {
@@ -368,6 +430,7 @@ function watchLabel(symbol: string): string {
 onMounted(() => {
   void loadDaily()
   void loadStrategies()
+  if (activeTab.value === 'compare') void loadComparison()
 })
 onBeforeUnmount(() => {
   if (detailSymbol.value && typeof document !== 'undefined') document.body.style.overflow = previousBodyOverflow
@@ -682,6 +745,213 @@ onBeforeUnmount(() => {
       <div v-else-if="!loading" class="ui-empty">
         <strong>暂时读不到选股结果</strong>
         <p>请稍后点击“刷新”重试。</p>
+      </div>
+    </section>
+
+    <!-- 方案对比 -->
+    <section
+      v-else-if="activeTab === 'compare'"
+      id="auto-panel-compare"
+      class="tab-panel compare-panel"
+      role="tabpanel"
+      aria-labelledby="auto-tab-compare"
+      data-testid="automatic-selection-compare"
+    >
+      <div v-if="compareLoading && !comparison" class="ui-empty" role="status">
+        <strong>正在读取多方案对比结果...</strong>
+      </div>
+      <div v-else-if="compareError" class="auto-notice auto-notice--danger" role="alert">{{ compareError }}</div>
+      <template v-else-if="comparison && comparison.strategies.length">
+        <section class="ui-panel" aria-labelledby="compare-common-title">
+          <header class="ui-panel-head">
+            <div>
+              <h3 id="compare-common-title">同日公平对账（共同已到期 {{ comparison.common_window.horizon }} 日评估）</h3>
+              <p>
+                各方案上线日期不同，这里只截取所有参与方案都有已到期 {{ comparison.common_window.horizon }} 日结果的同一批交易日（共
+                {{ fmtCount(comparison.common_window.common_dates_count) }} 期<template v-if="comparison.common_window.first_trade_date">，{{ fmtFullDate(comparison.common_window.first_trade_date) }} 至 {{ fmtFullDate(comparison.common_window.last_trade_date) }}</template>），消除行情阶段错位。
+              </p>
+            </div>
+          </header>
+          <template v-if="comparison.common_window.standings.length">
+            <div class="ui-table-wrap">
+              <table class="ui-table compare-table">
+                <thead>
+                  <tr>
+                    <th>选股方案</th>
+                    <th class="num">共同期数</th>
+                    <th class="num">跑赢期数（胜率）</th>
+                    <th class="num">平均每期差距</th>
+                    <th class="num">组合平均涨跌</th>
+                    <th class="num">最差一期差距</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="row in comparison.common_window.standings" :key="row.strategy_id">
+                    <td><strong>{{ row.name }}</strong></td>
+                    <td class="num">{{ row.periods }}</td>
+                    <td class="num">{{ row.wins }} / {{ row.periods }}（{{ fmtPct(row.win_rate, false, 0) }}）</td>
+                    <td class="num"><strong :class="toneForReturn(row.avg_excess_return)">{{ fmtPct(row.avg_excess_return) }}</strong></td>
+                    <td class="num" :class="toneForReturn(row.avg_basket_return)">{{ fmtPct(row.avg_basket_return) }}</td>
+                    <td class="num" :class="toneForReturn(row.worst_excess_return)">{{ fmtPct(row.worst_excess_return) }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <details v-if="comparison.common_window.series.length" class="common-series">
+              <summary>逐期对比明细（{{ comparison.common_window.series.length }} 个共同选出日）</summary>
+              <div class="ui-table-wrap">
+                <table class="ui-table compare-table">
+                  <thead>
+                    <tr>
+                      <th>选出日期</th>
+                      <th v-for="col in comparison.common_window.standings" :key="col.strategy_id" class="num">{{ col.name }}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="pt in comparison.common_window.series" :key="pt.trade_date">
+                      <td>{{ fmtFullDate(pt.trade_date) }}</td>
+                      <td
+                        v-for="col in comparison.common_window.standings"
+                        :key="col.strategy_id"
+                        class="num"
+                        :class="toneForReturn(pt.excess_by_strategy[String(col.strategy_id)])"
+                      >
+                        {{ fmtPct(pt.excess_by_strategy[String(col.strategy_id)]) }}
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          </template>
+          <div v-else class="ui-empty">
+            <strong>暂无多方案共同已到期的 5 日记录</strong>
+            <p>等各方案在同一批选出日满 5 个交易日后，这里会自动展示同日成绩对比。</p>
+          </div>
+          <p v-if="unmatureStrategiesNote" class="compare-footnote">{{ unmatureStrategiesNote }}</p>
+        </section>
+
+        <section class="ui-panel" aria-labelledby="compare-cards-title">
+          <header class="ui-panel-head">
+            <div>
+              <h3 id="compare-cards-title">各方案持仓画像与验证状态<template v-if="comparison.as_of_trade_date">（截面 {{ fmtFullDate(comparison.as_of_trade_date) }}）</template></h3>
+              <p>未完成两阶段历史回测通过的挑战者仅作并排观察记录，不代表历史有效。</p>
+            </div>
+          </header>
+          <div class="compare-card-grid">
+            <article v-for="item in comparison.strategies" :key="item.strategy_id" class="compare-card">
+              <header class="compare-card-head">
+                <div>
+                  <h4>{{ item.name }}</h4>
+                  <div class="compare-badges">
+                    <span class="ui-pill" :class="item.validation_status === 'validated' ? 'ui-pill--ok' : 'ui-pill--warning'">
+                      {{ item.validation_label }}
+                    </span>
+                    <span v-if="item.is_default_display" class="ui-pill ui-pill--muted">当前默认展示</span>
+                    <span v-if="item.is_official" class="ui-pill ui-pill--muted">正式方案</span>
+                  </div>
+                </div>
+                <button class="ui-btn ui-btn--ghost" type="button" @click="switchToStrategyToday(item.strategy_id)">查看名单</button>
+              </header>
+              <p class="compare-brief">{{ item.method_brief }}</p>
+              <dl class="compare-facts">
+                <div>
+                  <dt>换仓与分散约束</dt>
+                  <dd>
+                    {{ item.rebalance_mode === 'periodic' && item.rebalance_every_days ? `每 ${item.rebalance_every_days} 个交易日换仓` : '每交易日重排' }}
+                    · {{ item.max_per_industry > 0 ? `单行业最多 ${item.max_per_industry} 只` : '不限单行业数量' }}
+                  </dd>
+                </div>
+                <template v-if="item.portfolio_profile">
+                  <div>
+                    <dt>市值 / 日均成交中位数</dt>
+                    <dd>
+                      {{ fmtNum(item.portfolio_profile.median_total_mv_yi, 1) }} 亿元 /
+                      {{ fmtNum(item.portfolio_profile.median_avg_amount_wan, 0) }} 万元
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>大中小盘分布（共 {{ item.portfolio_profile.pick_count }} 只）</dt>
+                    <dd>
+                      小盘 {{ item.portfolio_profile.cap_distribution.small }} ·
+                      中盘 {{ item.portfolio_profile.cap_distribution.mid }} ·
+                      大盘 {{ item.portfolio_profile.cap_distribution.large }}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>集中度最高行业</dt>
+                    <dd>
+                      <template v-if="item.portfolio_profile.top_industries.length">
+                        {{ item.portfolio_profile.top_industries.map((ind) => `${ind.industry} ${ind.count}只`).join('、') }}
+                        （最高占 {{ fmtPct(item.portfolio_profile.max_industry_share, false, 0) }}）
+                      </template>
+                      <template v-else>—</template>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>当期选出后至今</dt>
+                    <dd>
+                      <template v-if="item.portfolio_profile.since_selection?.basket_return != null">
+                        组合 <strong :class="toneForReturn(item.portfolio_profile.since_selection.basket_return)">{{ fmtPct(item.portfolio_profile.since_selection.basket_return) }}</strong>
+                        （差距 <span :class="toneForReturn(item.portfolio_profile.since_selection.excess_return)">{{ fmtPct(item.portfolio_profile.since_selection.excess_return) }}</span>）
+                      </template>
+                      <span v-else class="muted-value">观察中</span>
+                    </dd>
+                  </div>
+                </template>
+                <div>
+                  <dt>累计 5 日 / 20 日平均差距</dt>
+                  <dd>
+                    <template v-if="horizonOf(item, 5)?.completed">
+                      5日 <strong :class="toneForReturn(horizonOf(item, 5)?.avg_excess_return)">{{ fmtPct(horizonOf(item, 5)?.avg_excess_return) }}</strong>（{{ horizonOf(item, 5)?.wins }}/{{ horizonOf(item, 5)?.completed }}）
+                    </template>
+                    <span v-else class="muted-value">5日暂无到期</span>
+                    ·
+                    <template v-if="horizonOf(item, 20)?.completed">
+                      20日 <strong :class="toneForReturn(horizonOf(item, 20)?.avg_excess_return)">{{ fmtPct(horizonOf(item, 20)?.avg_excess_return) }}</strong>（{{ horizonOf(item, 20)?.wins }}/{{ horizonOf(item, 20)?.completed }}）
+                    </template>
+                    <span v-else class="muted-value">20日暂无到期</span>
+                  </dd>
+                </div>
+              </dl>
+            </article>
+          </div>
+        </section>
+
+        <section v-if="comparison.overlap.pairs.length" class="ui-panel" aria-labelledby="compare-overlap-title">
+          <header class="ui-panel-head">
+            <div>
+              <h3 id="compare-overlap-title">入选股票重合度<template v-if="comparison.overlap.trade_date">（{{ fmtFullDate(comparison.overlap.trade_date) }}）</template></h3>
+              <p>重合越低，说明两个方案挑股逻辑越互补；重合越高，说明选到的是同一批股票。</p>
+            </div>
+          </header>
+          <div class="ui-table-wrap">
+            <table class="ui-table compare-table">
+              <thead>
+                <tr>
+                  <th>方案 A</th>
+                  <th>方案 B</th>
+                  <th class="num">共同入选</th>
+                  <th class="num">重合比例</th>
+                  <th>共同股票代码</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="pair in comparison.overlap.pairs" :key="`${pair.left_strategy_id}-${pair.right_strategy_id}`">
+                  <td>{{ pair.left_name }}</td>
+                  <td>{{ pair.right_name }}</td>
+                  <td class="num">{{ pair.shared_count }} 只</td>
+                  <td class="num">{{ fmtPct(pair.jaccard, false, 1) }}</td>
+                  <td class="overlap-codes">{{ pair.shared_symbols.length ? pair.shared_symbols.join('、') : '无重合' }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </template>
+      <div v-else class="ui-empty">
+        <strong>暂无可对比的选股方案</strong>
+        <p>待每日选股运行完成后自动汇总多方案对比数据。</p>
       </div>
     </section>
 
@@ -1161,8 +1431,26 @@ onBeforeUnmount(() => {
 .zero-line { stroke: var(--line-strong); stroke-width: 1; vector-effect: non-scaling-stroke; }
 .track-table-wrap { max-height: 520px; }
 .track-table th.num,
-.track-table td.num { text-align: right; }
+.track-table td.num,
+.compare-table th.num,
+.compare-table td.num { text-align: right; }
 .notes { margin: 0; padding-left: 20px; color: var(--muted); font-size: 12px; line-height: 1.7; }
+
+.compare-footnote { margin: 0; border-top: 1px solid var(--line); padding: 10px 16px; color: var(--muted); font-size: 12px; line-height: 1.6; }
+.common-series { border-top: 1px solid var(--line); padding: 10px 16px; }
+.common-series summary { color: var(--muted); font-size: 12px; cursor: pointer; }
+.common-series .ui-table-wrap { margin-top: 8px; max-height: 320px; }
+.compare-card-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; padding: 12px 16px 16px; }
+.compare-card { display: grid; align-content: start; gap: 10px; border: 1px solid var(--line); border-radius: 8px; padding: 16px; background: var(--surface-2); }
+.compare-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.compare-card-head h4 { margin: 0; font-size: 16px; font-weight: 500; line-height: 1.4; }
+.compare-badges { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.compare-brief { margin: 0; color: #d8d2c2; font-size: 13px; line-height: 1.6; }
+.compare-facts { display: grid; gap: 8px; margin: 0; border-top: 1px solid var(--line); padding-top: 10px; }
+.compare-facts div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; font-size: 13px; }
+.compare-facts dt { color: var(--muted); font-size: 12px; }
+.compare-facts dd { margin: 0; font-variant-numeric: tabular-nums; text-align: right; }
+.overlap-codes { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 
 .funnel { display: grid; gap: 12px; }
 .funnel-step { display: grid; gap: 4px; }
@@ -1252,7 +1540,8 @@ select:focus-visible,
   .pick-perf { grid-area: perf; }
   .summary-grid,
   .horizon-grid,
-  .method-grid { grid-template-columns: minmax(0, 1fr); }
+  .method-grid,
+  .compare-card-grid { grid-template-columns: minmax(0, 1fr); }
   .horizon-grid article + article { border-top: 1px solid var(--line); border-left: 0; }
 }
 

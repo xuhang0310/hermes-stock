@@ -258,6 +258,16 @@ FEATURES: tuple[Feature, ...] = (
 )
 
 
+PIT_FEATURES: tuple[Feature, ...] = (
+    Feature("pit_roe", "PIT财报", lambda c: c.raw("fina_pit", "roe")),
+    Feature("pit_gpm", "PIT财报", lambda c: c.raw("fina_pit", "grossprofit_margin")),
+    Feature("pit_debt_to_assets", "PIT财报", lambda c: c.raw("fina_pit", "debt_to_assets")),
+    Feature("pit_ocf_yoy", "PIT财报", lambda c: c.raw("fina_pit", "ocf_yoy")),
+    Feature("pit_profit_accel", "PIT财报", lambda c: c.raw("fina_pit", "profit_accel")),
+)
+ALL_FEATURES = (*FEATURES, *PIT_FEATURES)
+
+
 def check_range(panel: Panel, end: str, *, allow_validation_data: bool) -> None:
     if end > DEV_END and not allow_validation_data:
         raise ValueError(f"{end} 超出开发区间：{DEV_END} 之后的数据留给 Q5 验证")
@@ -356,10 +366,11 @@ def compute_all(panel: Panel, out: Path | None = None, *, rows: np.ndarray | Non
     folder = out / "_cache" / f"features_{panel.dates[-1]}" if out else None
     if folder:
         folder.mkdir(parents=True, exist_ok=True)
-    for feature in FEATURES:
+    for feature in ALL_FEATURES:
         if names is not None and feature.name not in names:
             continue
-        path = folder / f"{feature.name}.npy" if folder else None
+        # PIT 原矩阵已有缓存；修订财报后重新派生，避免命中旧特征缓存。
+        path = folder / f"{feature.name}.npy" if folder and feature not in PIT_FEATURES else None
         if path is not None and path.exists():
             results[feature.name] = np.load(path, mmap_mode="r")
             continue
@@ -388,13 +399,17 @@ def run_ic(out: Path, *, start: str = DEV_START, end: str = DEV_END, allow_valid
     labels = {days: forward_return(panel, days, last_exit_date=end) for days in (5, 10, 20)}
     stats: dict[str, dict] = {}
     pending: list[str] = []
-    for feature in FEATURES:
+    for feature in ALL_FEATURES:
         if feature.group != CHIP_GROUP and coverage(features[feature.name], rows) < MIN_COVERAGE:
             pending.append(feature.name)
             continue
         if feature.group == CHIP_GROUP:
             continue  # 2018 年才有数据，这段只有一年，不判定（第 4.7 节）
-        summary = summarize_ic(feature_ic(panel, np.asarray(features[feature.name]), labels[LABEL_DAYS], rows))
+        ic = feature_ic(panel, np.asarray(features[feature.name]), labels[LABEL_DAYS], rows)
+        if ic.empty and feature in PIT_FEATURES:
+            pending.append(feature.name)
+            continue
+        summary = summarize_ic(ic)
         summary["group"] = feature.group
         for days in (5, 20):
             summary[f"ic_{days}"] = float(feature_ic(panel, np.asarray(features[feature.name]), labels[days], rows).mean())
