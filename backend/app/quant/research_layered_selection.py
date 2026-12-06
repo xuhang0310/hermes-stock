@@ -289,9 +289,9 @@ def load_index_series(out: Path, code: str, dates: list[str]) -> np.ndarray:
     """从分段指数文件对齐日期；不回填未知日期，不使用决策日之后的值。"""
     closes = {}
     for path in sorted((out / "index_daily").glob(f"{code}.*.tsv.gz")):
-        # research_data 文件名是 code.start.end；开发阶段不打开全在未来的分段。
+        # 仅 code.start.end 能按起始日跳段；code.end 仍须逐行截断历史数据。
         parts = path.name.split(".")
-        if dates and len(parts) >= 5 and parts[2].isdigit() and parts[2] > dates[-1]:
+        if dates and len(parts) >= 6 and parts[2].isdigit() and parts[3].isdigit() and parts[2] > dates[-1]:
             continue
         header, rows = _read_day(path)
         for row in rows:

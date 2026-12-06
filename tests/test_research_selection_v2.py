@@ -267,6 +267,17 @@ class LayeredV2Tests(unittest.TestCase):
             path.write_bytes(b"future file must not be read")
             values = layered.load_index_series(out, "000300.SH", ["20170102", "20170103", "20170104", "20170105"])
             np.testing.assert_allclose(values, [np.nan, 100, np.nan, 110], equal_nan=True)
+
+    def test_index_loader_reads_history_from_single_and_double_date_filenames(self):
+        for filename in ("000300.SH.20261204.tsv.gz", "000300.SH.20110104.20261204.tsv.gz"):
+            with self.subTest(filename=filename), tempfile.TemporaryDirectory() as folder:
+                out = Path(folder)
+                write_table(out/"index_daily"/filename, ["trade_date", "close"],
+                            [["20181227", 3000], ["20181228", 3010],
+                             ["20190102", 9000], ["20261204", 9999]])
+                values = layered.load_index_series(out, "000300.SH", ["20181227", "20181228"])
+                np.testing.assert_array_equal(values, [3000, 3010])
+
     def test_index_trends_affect_caps_without_reading_future_closes(self):
         panel = _panel(_trend(220, [.001]*10+[0]*10))
         panel._arrays[("daily", "amount")][:] = np.linspace(100000, 50000, 220)[:, None]

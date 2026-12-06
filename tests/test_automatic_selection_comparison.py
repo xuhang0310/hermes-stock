@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -20,7 +20,7 @@ from backend.app.core.database import Base
 from backend.app.core.models import (
     AutomaticSelectionCandidate as Candidate, AutomaticSelectionRun as Run,
     AutomaticSelectionEvaluation as Evaluation, AutomaticSelectionStrategy as Strategy,
-    StockEventSignal, StockFinancialPit, User,
+    MarketRegimeDaily, StockEventSignal, StockFinancialPit, User,
 )
 from backend.app.quant import automatic_selection_api as api
 from backend.app.quant import automatic_selection_presentation as p
@@ -50,6 +50,10 @@ class ComparisonTests(unittest.TestCase):
         self.permissions = {"data:read"}
         app = FastAPI()
         app.include_router(api.router)
+        def test_db():
+            with self.session() as db:
+                yield db
+        app.dependency_overrides[api.get_db] = test_db
         app.dependency_overrides[get_current_user] = lambda: AuthContext(
             user=User(id=1, username="reader", role="viewer", password_hash="test"),
             permissions=self.permissions)
@@ -98,6 +102,85 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(missing.json()["message"], "指定交易日尚无已完成的多方案对比结果")
         self.permissions.clear()
         self.assertEqual(self.client.get("/api/automatic-selection/comparison").status_code, 403)
+
+    def test_daily_regime_cap_reads_only_the_completed_model_rank_target_day(self):
+        sid = self.add_strategy("model-rank-30", s.MODEL_RANK_STRATEGY_CONFIG)
+        for day in ("20261204", "20261205"):
+            self.add_run(sid, day, ["600001.SH"], eval_status="pending")
+        with self.session() as db:
+            db.add(MarketRegimeDaily(trade_date="20261204", stance="defense",
+                                    regime_score=18.04, max_position_ratio=.3))
+            db.commit()
+        statements = []
+        def capture(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+        event.listen(self.engine, "before_cursor_execute", capture)
+        self.addCleanup(event.remove, self.engine, "before_cursor_execute", capture)
+        response = self.client.get(f"/api/automatic-selection/daily?strategy_id={sid}&trade_date=20261204")
+        self.assertEqual(response.status_code, 200)
+        data = response.json()["data"]
+        self.assertIn("regime_cap", data)
+        self.assertEqual(data["regime_cap"], {
+            "trade_date": "20261204", "stance": "defense", "stance_label": "防守",
+            "regime_score": 18.0, "max_position_pct": 30,
+            "summary": "大盘温度：防守（18 分） · 实证参考总仓位上限 30%",
+            "evidence_note": (
+                "2019–2026 样本外验证：模型前 30 配合 L1 动态仓位上限（90%/60%/30%），"
+                "最大回撤由 -40.3% 降至 -18.5%（夏普 0.954 vs 0.891），代价是平均仓位约 56%、牛市急涨年份少赚。"
+            ),
+        })
+        missing = self.client.get(f"/api/automatic-selection/daily?strategy_id={sid}&trade_date=20261205")
+        self.assertEqual(missing.status_code, 200)
+        self.assertIsNone(missing.json()["data"]["regime_cap"])
+        # A missing target day must neither use the previous day's row nor create a default.
+        with self.session() as db:
+            self.assertEqual(db.scalars(select(MarketRegimeDaily.trade_date)).all(), ["20261204"])
+        self.assertTrue(all(sql.lstrip().upper().startswith("SELECT") for sql in statements))
+
+    def test_daily_unvalidated_strategies_never_show_regime_cap(self):
+        with self.session() as db:
+            db.add(MarketRegimeDaily(trade_date="20261204", stance="attack",
+                                    regime_score=80, max_position_ratio=.9))
+            db.commit()
+        for key, config in (("forward-multifactor", s.DEFAULT_STRATEGY_CONFIG),
+                            ("model-quality-30", s.MODEL_QUALITY_STRATEGY_CONFIG),
+                            ("layered-swing-30", s.LAYERED_STRATEGY_CONFIG)):
+            with self.subTest(strategy=key):
+                sid = self.add_strategy(key, config)
+                self.add_run(sid, "20261204", ["600001.SH"], eval_status="pending")
+                response = self.client.get(f"/api/automatic-selection/daily?strategy_id={sid}")
+                self.assertEqual(response.status_code, 200)
+                self.assertIn("regime_cap", response.json()["data"])
+                self.assertIsNone(response.json()["data"]["regime_cap"])
+
+    def test_regime_cap_skips_empty_or_unfinished_runs_without_querying(self):
+        data = self.client.get("/api/automatic-selection/daily").json()["data"]
+        self.assertIn("regime_cap", data)
+        self.assertIsNone(data["regime_cap"])
+        sid = self.add_strategy("model-rank-30", s.MODEL_RANK_STRATEGY_CONFIG)
+        self.add_run(sid, "20261204", [], status="running", eval_status="pending")
+        data = self.client.get(f"/api/automatic-selection/daily?strategy_id={sid}").json()["data"]
+        self.assertIsNone(data["regime_cap"])
+        strategy = {"strategy_key": "model-rank-30"}
+        completed = {"status": "completed", "target_trade_date": "20261204"}
+        cases = [(None, completed), (strategy, None),
+                 (strategy, {**completed, "target_trade_date": ""}),
+                 *[(strategy, {**completed, "status": status}) for status in ("running", "failed", "blocked")],
+                 *[({"strategy_key": key}, completed) for key in ("forward-multifactor", "model-quality-30", "layered-swing-30")]]
+        with patch.object(p, "SessionLocal", side_effect=AssertionError("no regime query allowed")) as session:
+            for strategy, detail in cases:
+                self.assertIsNone(p._safe_regime_cap(strategy, detail))
+            session.assert_not_called()
+
+    def test_daily_regime_cap_read_failure_does_not_block_results(self):
+        sid = self.add_strategy("model-rank-30", s.MODEL_RANK_STRATEGY_CONFIG)
+        self.add_run(sid, "20261204", ["600001.SH"], eval_status="pending")
+        MarketRegimeDaily.__table__.drop(self.engine)
+        with self.assertLogs(p.logger, level="WARNING"):
+            response = self.client.get(f"/api/automatic-selection/daily?strategy_id={sid}")
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(response.json()["data"]["regime_cap"])
+        self.assertEqual(response.json()["data"]["picks"][0]["symbol"], "600001.SH")
 
     def test_new_challenger_does_not_erase_common_window_or_change_default(self):
         a = self.add_strategy("model-rank-30", s.MODEL_RANK_STRATEGY_CONFIG)

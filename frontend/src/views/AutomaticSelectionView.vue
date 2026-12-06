@@ -594,6 +594,24 @@ onBeforeUnmount(() => {
             </ul>
           </div>
           <div class="conclusion-side">
+            <div
+              v-if="daily.regime_cap"
+              class="regime-cap-card"
+              :class="`regime-${daily.regime_cap.stance}`"
+              data-testid="automatic-selection-regime-cap"
+            >
+              <div class="regime-cap-head">
+                <span>大盘温度（实证控仓参考）</span>
+                <span
+                  class="ui-pill"
+                  :class="daily.regime_cap.stance === 'attack' ? 'ui-pill--ok' : daily.regime_cap.stance === 'defense' ? 'ui-pill--warning' : 'ui-pill--muted'"
+                >
+                  {{ daily.regime_cap.stance_label }}<template v-if="daily.regime_cap.regime_score != null"> · {{ fmtNum(daily.regime_cap.regime_score, 0) }} 分</template>
+                </span>
+              </div>
+              <strong>总仓位上限 {{ daily.regime_cap.max_position_pct }}%</strong>
+              <small>{{ daily.regime_cap.evidence_note }}</small>
+            </div>
             <div class="since-card" data-testid="automatic-selection-since">
               <span>选出后至今</span>
               <template v-if="since?.status === 'observing'">
@@ -1311,6 +1329,13 @@ onBeforeUnmount(() => {
 .conclusion-facts b { border: 1px solid var(--line); border-radius: 999px; padding: 2px 8px; color: var(--text); font-size: 12px; font-weight: 400; }
 .conclusion-facts b.change-added { border-color: rgba(242, 84, 184, .35); color: #ef9dce; }
 .conclusion-side { display: grid; align-content: start; gap: 12px; }
+.regime-cap-card { display: grid; gap: 4px; border: 1px solid var(--line); border-left: 2px solid var(--gold-dim); border-radius: 4px; padding: 12px 16px; background: var(--surface-2); }
+.regime-cap-card.regime-attack { border-left-color: var(--ok); }
+.regime-cap-card.regime-defense { border-left-color: var(--warning); }
+.regime-cap-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; }
+.regime-cap-head > span:first-child { color: var(--muted); font-size: 12px; }
+.regime-cap-card strong { color: var(--gold-2); font-size: 20px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.regime-cap-card small { color: var(--muted); font-size: 12px; line-height: 1.5; }
 .since-card { display: grid; gap: 4px; border: 1px solid var(--line); border-radius: 4px; padding: 12px 16px; background: var(--surface-2); }
 .since-card span { color: var(--muted); font-size: 12px; }
 .since-card strong { font-size: 24px; font-weight: 500; font-variant-numeric: tabular-nums; }

@@ -153,3 +153,24 @@
 - 若系统尚无任何启用策略，`strategies` 返回 `[]`，`common_window.common_dates_count = 0`，`overlap.pairs = []`，HTTP 仍返回 `200`（前端渲染空状态，不弹红框报错）。
 - 若传入 `trade_date` 格式不合法，FastAPI Query 校验返回 `422`；若指定 `trade_date` 在所有启用策略中均无已完成运行，返回 HTTP `404` + `fail("指定交易日尚无已完成的多方案对比结果", code="not_found")`。
 - `common_window` 仅纳入在最新窗口内**至少有 1 期已完成 5 日评估**的启用策略做日期求交集，避免刚新建、0 期到期的挑战者把所有老方案的共同对比区间清空为 0 期（0 期的新挑战者仍在 `strategies` 列表和 `overlap` 持仓重合度中完整展示，并在共同窗口旁注明“新方案尚无到期 5 日评估，暂不参与历史交集统计”）。
+
+
+---
+
+## 4. `GET /api/automatic-selection/daily` 增量字段：`regime_cap`（2026-12-06 实证通过后接入）
+
+基于 `2026-12-06` 唯一一次样本外验证通过的结论（`model_30_l1_cap`，见 `docs/quant-selection-v2-plan.md` 第 5.2 节），当 `daily_view` 展示的是已验证的 **`model-rank-30`** 时，响应顶层增加可选只读字段 `regime_cap`（其他未验证策略该字段为 `null`；若当日 `market_regime` 尚无记录则优雅返回 `null`，绝不阻塞主接口）：
+
+```json
+{
+  "regime_cap": {
+    "trade_date": "20261204",
+    "stance": "defense",
+    "stance_label": "防守",
+    "regime_score": 18.0,
+    "max_position_pct": 30,
+    "summary": "大盘温度：防守（18 分）· 实证参考总仓位上限 30%",
+    "evidence_note": "2019–2026 样本外验证：模型前 30 配合 L1 动态仓位上限（90%/60%/30%），最大回撤由 -40.3% 降至 -18.5%（夏普 0.954 vs 0.891），代价是平均仓位约 56%、牛市急涨年份少赚。"
+  }
+}
+```

@@ -2183,6 +2183,17 @@ export type AutomaticSelectionStrategyBrief = {
   version: number
   lifecycle_state: AutomaticSelectionLifecycle
   is_official: boolean
+  validation_status?: 'validated' | 'unvalidated'
+}
+
+export type AutomaticSelectionRegimeCap = {
+  trade_date: string
+  stance: 'attack' | 'neutral' | 'defense' | string
+  stance_label: string
+  regime_score: number | null
+  max_position_pct: number
+  summary: string
+  evidence_note: string
 }
 
 export type AutomaticSelectionDaily = {
@@ -2233,6 +2244,7 @@ export type AutomaticSelectionDaily = {
     removed: Array<{ symbol: string; name: string }>
     basket: { count: number; per_stock: number; equal_total: number; one_lot_total: number; text: string } | null
   } | null
+  regime_cap?: AutomaticSelectionRegimeCap | null
   funnel: AutomaticSelectionFunnel | null
   method: AutomaticSelectionMethod
   performance: {

@@ -63,6 +63,7 @@ function dailyPayload(tradeDate, overrides = {}) {
     picks: [pick(`${tradeDate}-A`), pick(`${tradeDate}-B`, { rank: 2 })],
     removed: [],
     operation: null,
+    regime_cap: null,
     funnel: null,
     method: {},
     performance: { since_selection: null, horizons: [] },
@@ -319,6 +320,10 @@ test('data sync status is visible in plain words, technical detail only for oper
   assert.match(template, /beijingFromDb\(dataSync\.at\)/)
   assert.match(typesSource, /export type AutomaticSelectionDataSync = \{/)
   assert.match(typesSource, /data_sync: AutomaticSelectionDataSync \| null/)
+  assert.match(typesSource, /export type AutomaticSelectionRegimeCap = \{/)
+  assert.match(typesSource, /regime_cap\?: AutomaticSelectionRegimeCap \| null/)
+  assert.match(template, /v-if="daily\.regime_cap"[\s\S]*data-testid="automatic-selection-regime-cap"/)
+  assert.match(template, /总仓位上限 \{\{ daily\.regime_cap\.max_position_pct \}\}%/)
 })
 
 test('switching strategy reloads the day and the track record for that strategy', async () => {

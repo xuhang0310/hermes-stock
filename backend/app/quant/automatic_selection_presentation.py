@@ -21,7 +21,7 @@ from typing import Any, Iterable
 from sqlalchemy import func, select
 
 from backend.app.core.database import SessionLocal
-from backend.app.core.models import DailyBar, JobRun, ScheduledJob
+from backend.app.core.models import DailyBar, JobRun, MarketRegimeDaily, ScheduledJob
 from backend.app.market.market_sync import load_local_adj_factors, load_local_open_trade_dates
 from backend.app.quant import automatic_selection_repository as repository
 from backend.app.quant.automatic_selection_evaluation import EVALUATION_HORIZONS
@@ -42,7 +42,10 @@ DISCLAIMER = "这是按固定规则打分排序的研究结果，不是对未来
 MODEL_RANK_NOTE = (
     "模型排名用 2012 到 2018 年的数据挑出的 7 项量价特征训练，在 2019 年以后的历史上验证过一次："
     "选 30 只、每 10 个交易日换仓，扣费后年化比可选股票平均高约 15 个百分点，8 年里 7 年跑赢，"
-    "但最大回撤比平均深约 5 个百分点。选到的多是小盘、成交冷清的股票，资金量大时开盘价买不进。"
+    "但最大回撤比平均深约 5 个百分点。"
+    "2026 年 12 月样本外验证确认，配合大盘温度动态控制总仓位上限（进攻 90% / 中性 60% / 防守 30%），"
+    "2019–2026 年最大回撤可从约 40% 降到 18.5%，代价是平均仓位约五成半、牛市急涨年份会少赚。"
+    "选到的多是小盘、成交冷清的股票，资金量大时开盘价买不进。"
     "历史成绩不代表以后。"
 )
 LAYERED_NOTE = (
@@ -53,6 +56,7 @@ LAYERED_NOTE = (
 MODEL_QUALITY_NOTE = (
     "模型优选在模型排名基础上剔除近期重大利空与最新已披露财报中的高负债亏损股，"
     "单行业最多 4 只，每 10 个交易日更新名单。挑战者观察中，未验证，效果以独立研究和前瞻评估记录为准。"
+    "2026-12-06 在 2018 年及以前开发集未通过风控改善门槛，未进入样本外终测，仅作为未验证挑战者观察记录。"
 )
 SCHEDULE_NOTE = "每个交易日 17:30 自动同步收盘数据（失败每 30 分钟重试到 22:00），成功后自动选股。"
 
@@ -194,9 +198,46 @@ def daily_view(*, trade_date: str | None = None, strategy_id: int | None = None)
         "performance": _run_performance(detail, since),
         "track_brief": _track_brief(int(strategy["id"])),
         "data_sync": _safe_data_sync_view(),
+        "regime_cap": _safe_regime_cap(strategy, detail),
         "disclaimer": DISCLAIMER,
         "limitations": RESEARCH_LIMITATIONS,
     }
+
+
+def _safe_regime_cap(strategy: dict[str, Any] | None, detail: dict[str, Any] | None) -> dict[str, Any] | None:
+    """仅为已完成的模型前 30 结果读取目标日仓位上限，不补算或回退默认值。"""
+    if (strategy or {}).get("strategy_key") != "model-rank-30" or (detail or {}).get("status") != "completed":
+        return None
+    target = (detail or {}).get("target_trade_date")
+    if not target:
+        return None
+    try:
+        from backend.app.quant.market_regime import regime_row_to_dict
+
+        compact_date = str(target).replace("-", "")
+        with SessionLocal() as db:
+            row = db.get(MarketRegimeDaily, compact_date)
+            if row is None or not row.stance or row.max_position_ratio is None:
+                return None
+            info = regime_row_to_dict(row)
+        max_pct = int(round(float(info["max_position_ratio"]) * 100))
+        score = _finite(info.get("regime_score"))
+        score_part = f"（{score:.0f} 分）" if score is not None else ""
+        return {
+            "trade_date": str(info["trade_date"]),
+            "stance": str(info["stance"]),
+            "stance_label": str(info["stance_label"]),
+            "regime_score": round(score, 1) if score is not None else None,
+            "max_position_pct": max_pct,
+            "summary": f"大盘温度：{info['stance_label']}{score_part} · 实证参考总仓位上限 {max_pct}%",
+            "evidence_note": (
+                "2019–2026 样本外验证：模型前 30 配合 L1 动态仓位上限（90%/60%/30%），"
+                "最大回撤由 -40.3% 降至 -18.5%（夏普 0.954 vs 0.891），代价是平均仓位约 56%、牛市急涨年份少赚。"
+            ),
+        }
+    except Exception as exc:
+        logger.warning("读取自动选股大盘温度失败 trade_date=%s error=%s", target, exc)
+        return None
 
 
 DIGEST_TOP_N = 5
@@ -524,7 +565,10 @@ def strategy_comparison(*, limit: int = 60, trade_date: str | None = None) -> di
 
 def _comparison_method(config: dict[str, Any]) -> str:
     if uses_model_quality(config):
-        return "模型排名叠加重大利空与高负债亏损排雷，每10日更新，单行业最多4只（未验证）"
+        return (
+            "模型排名叠加重大利空与高负债亏损排雷，每10日更新，单行业最多4只（未验证）。"
+            "2026-12-06 在 2018 年及以前开发集未通过风控改善门槛，未进入样本外终测，仅作为未验证挑战者观察记录。"
+        )
     if uses_layered_score(config):
         return "行业、基本面、预期差、时机、事件五层加权，每10日更新（未验证）"
     if uses_model_rank(config):
@@ -1496,6 +1540,7 @@ def _empty_view(strategy: dict[str, Any] | None, index: list[dict[str, Any]], la
         "performance": {"since_selection": None, "horizons": []},
         "track_brief": None,
         "data_sync": _safe_data_sync_view(),
+        "regime_cap": None,
         "disclaimer": DISCLAIMER,
         "limitations": RESEARCH_LIMITATIONS,
     }
