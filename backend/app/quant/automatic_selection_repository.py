@@ -28,6 +28,7 @@ from backend.app.quant.automatic_selection_scoring import (
     MODEL_RANK_STRATEGY_KEY,
     MODEL_QUALITY_STRATEGY_CONFIG,
     MODEL_QUALITY_STRATEGY_KEY,
+    MIDLARGE_QUALITY_STRATEGY_CONFIG,
     DEFAULT_STRATEGY_CONFIG,
     canonical_json,
     config_hash,
@@ -36,6 +37,7 @@ from backend.app.quant.automatic_selection_scoring import (
 )
 
 ACTIVE_STATES = ("official", "challenger", "shadow")
+MIDLARGE_QUALITY_STRATEGY_KEY = "midlarge-quality-30"
 TERMINAL_RUN_STATUSES = ("completed", "blocked")
 _STRATEGY_KEY_RE = re.compile(r"^[a-z][a-z0-9-]{2,63}$")
 
@@ -125,6 +127,17 @@ def ensure_model_quality_strategy() -> dict[str, Any] | None:
         MODEL_QUALITY_STRATEGY_KEY, MODEL_QUALITY_STRATEGY_CONFIG,
         name="模型优选前 30（行业分散+排雷挑战者，未验证）",
         note="系统幂等创建模型优选挑战者：行业分散与排雷，未验证，仅并排观察",
+    )
+
+
+def ensure_midlarge_quality_strategy() -> dict[str, Any] | None:
+    """独立透明规则挑战者；未验证，不改变默认展示或人工停用状态。"""
+    return _ensure_challenger(
+        MIDLARGE_QUALITY_STRATEGY_KEY, MIDLARGE_QUALITY_STRATEGY_CONFIG,
+        name="中大盘价值低波前 30（挑战者，未验证）",
+        note=("仅在总市值前 40% 且日均成交不低于 5000 万元的中大盘股中挑选，"
+              "综合低换手、量价回踩、低波动、市盈率与 ROE/利润加速度，"
+              "单行业最多 4 只、每 20 个交易日更新（挑战者观察中，未验证）"),
     )
 
 

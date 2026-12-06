@@ -33,6 +33,7 @@ from backend.app.quant.automatic_selection_scoring import (
     uses_layered_score,
     uses_model_rank,
     uses_model_quality,
+    uses_midlarge_quality,
     validate_config,
 )
 
@@ -62,9 +63,20 @@ MODEL_QUALITY_NOTE = (
     "M2 未导出或接入线上。当前模型优选仍用原七特征、行业分散与 PIT/公告排雷，保持未验证，继续积累前瞻评估。"
 )
 SCHEDULE_NOTE = "每个交易日 17:30 自动同步收盘数据（失败每 30 分钟重试到 22:00），成功后自动选股。"
+MIDLARGE_QUALITY_NOTE = (
+    "仅在总市值前 40% 且近 20 日平均成交额不低于 5000 万元的沪深中大盘股内，"
+    "将低换手、量价回踩、规模残差回报、低波动、市盈率、ROE 与利润加速度七项指标按方向转成分位，"
+    "至少五项有值才取有效项的等权均值；单行业最多 4 只，每 20 个交易日更新。"
+    "2026-12-06 中大盘研究：ML2 在 2019–2026 年唯一终测年化 +10.3%，"
+    "跑赢沪深 300 约 6.5 个百分点，最大回撤 -29.7%，持仓总市值中位数约 235 亿元；"
+    "但 2025 年同池超额为 -14.34%，拖累信息比至 0.28 < 0.50，未通过终测门槛。"
+    "ML2 未导出。当前方案采用与 ML4 同源的同池七项透明指标，不沿用树模型成绩作为本方案成绩，"
+    "独立作为挑战者观察中（未验证），继续记录前瞻表现。"
+)
 
 # (key, 名称, 包含的特征, 计分方向说明)
 DIMENSIONS: tuple[tuple[str, str, tuple[str, ...], str], ...] = (
+    ("midlarge", "中大盘综合", ("midlarge_quality",), "在总市值前 40% 的中大盘股内综合低换手、缩量回踩、低波动、低估值与 ROE/利润增速（挑战者观察中，未验证）"),
     ("quality_model", "模型优选", ("model_quality",), "在模型排名基础上剔除重大利空与高负债亏损股，并限制单行业不超过 4 只（挑战者观察中，未验证）"),
     ("value", "估值", ("value_pe", "value_pb"), "市盈率、市净率越低越加分"),
     ("trend", "走势", ("momentum_20",), "近 20 个交易日涨得越多越加分（已复权）"),
@@ -85,6 +97,7 @@ DIMENSIONS: tuple[tuple[str, str, tuple[str, ...], str], ...] = (
 )
 _EXTRA_DIMENSION = ("extra", "附加因子", "策略额外配置的 TuShare 因子，按配置方向计分")
 _SHORT_PHRASES = {
+    "midlarge": "中大盘综合得分高于 {score}% 的合格股票",
     "quality_model": "模型优选排名高于 {score}% 的股票",
     "value": "估值比 {score}% 的股票便宜",
     "trend": "走势强于 {score}% 的股票",
@@ -95,6 +108,7 @@ _SHORT_PHRASES = {
     "extra": "附加因子好于 {score}% 的股票",
 }
 _GROUP_PHRASES = {
+    "midlarge": "中大盘综合得分靠前（未验证）",
     "quality_model": "模型优选排名靠前（未验证）",
     "value": "整体估值偏低",
     "trend": "近期走势偏强",
@@ -360,7 +374,7 @@ def operation_view(
     state = (run.get("sync_summary") or {}).get("rebalance") or {}
     added = [{"symbol": pick["symbol"], "name": pick["name"]} for pick in picks if pick["change_state"] == "added"]
     retained = sum(pick["change_state"] == "retained" for pick in picks)
-    if uses_model_quality(config) or uses_layered_score(config):
+    if uses_model_quality(config) or uses_layered_score(config) or uses_midlarge_quality(config):
         every = int(rule.get("every_days") or 1)
         due = bool(state.get("due"))
         return {
@@ -567,6 +581,8 @@ def strategy_comparison(*, limit: int = 60, trade_date: str | None = None) -> di
 
 
 def _comparison_method(config: dict[str, Any]) -> str:
+    if uses_midlarge_quality(config):
+        return MIDLARGE_QUALITY_NOTE
     if uses_model_quality(config):
         return (
             "模型排名叠加重大利空与高负债亏损排雷，每10日更新，单行业最多4只（未验证）。"
@@ -814,6 +830,8 @@ def _dimension_detail(key: str, item: dict[str, Any], score: int | None, reverse
         return f"近 20 个交易日平均每天波动约 {volatility * 100:.1f}%，比 {beats} 的合格股票平稳"
     if key == "model":
         return f"模型估计未来 10 个交易日的表现好于 {beats} 的合格股票（只是排先后，不是涨跌预测）"
+    if key == "midlarge":
+        return f"在总市值前 40% 的中大盘合格池内，七项透明指标综合得分高于 {beats} 的股票（挑战者观察中，未验证）"
     if key == "layered":
         return f"分层打分高于 {beats} 的合格股票（权重是人定的，没有回测）"
     return f"附加因子综合表现好于 {beats} 的合格股票"
@@ -1138,6 +1156,11 @@ def _track_brief(strategy_id: int) -> dict[str, Any] | None:
 
 
 _EXCLUSION_TEXT = {
+    "not_midlarge_cap": "属于总市值后 60% 的中小微盘股（本方案只看前 40% 中大盘）",
+    "midlarge_signal_insufficient": "中大盘量价或财报指标不足 5 项",
+    "midlarge_history_insufficient": "中大盘方案要求至少 60 根有效日线，当前历史不足",
+    "midlarge_source_unavailable": "中大盘方案的本地数据源暂不可用",
+    "not_midlarge_universe": "不属于本方案覆盖的沪深在册非 ST A 股",
     "not_listed": "已退市或暂停上市",
     "st": "ST / *ST 风险警示股",
     "listing_too_short": "上市时间太短",
@@ -1454,6 +1477,8 @@ def method_view(config: dict[str, Any]) -> dict[str, Any]:
             *(["剔除亏损（市盈率为负）或净资产为负的股票"] if _requires_valuation(config) else []),
             *(["只在有模型排名的沪深股票里挑（北交所和上市不满约 120 个交易日的不参与）"] if uses_model_rank(config) else []),
             *(["仅观察有模型分值且未命中重大利空或高负债亏损排雷的股票（未验证）"] if uses_model_quality(config) else []),
+            *(["仅在当日在册非 ST 沪深 A 股总市值前 40% 内比较，剔除近 30 日重大利空及最新已披露财报高负债亏损股",
+               "至少 60 根有效日线，七项量价、估值与财报指标至少五项有效（未验证）"] if uses_midlarge_quality(config) else []),
             *(["只在分层打分没有排除的股票里挑（排雷、破位、阴跌、成交不足等被排除的不参与）"] if uses_layered_score(config) else []),
             "剔除当天停牌、近 20 个交易日行情或复权数据不全的股票",
         ],
@@ -1472,6 +1497,7 @@ def method_view(config: dict[str, Any]) -> dict[str, Any]:
             + (MODEL_RANK_NOTE if uses_model_rank(config) else "")
             + (LAYERED_NOTE if uses_layered_score(config) else "")
             + (MODEL_QUALITY_NOTE if uses_model_quality(config) else "")
+            + (MIDLARGE_QUALITY_NOTE if uses_midlarge_quality(config) else "")
         ),
         "selection": selection_rules,
         "evaluation": [

@@ -31,6 +31,7 @@ from backend.app.quant.automatic_selection_scoring import (
     LAYERED_FEATURE,
     MODEL_RANK_FEATURE,
     MODEL_QUALITY_FEATURE,
+    MIDLARGE_QUALITY_FEATURE,
     RESEARCH_LIMITATIONS,
     SCORING_IMPLEMENTATION_VERSION,
     apply_membership_changes,
@@ -47,7 +48,9 @@ from backend.app.quant.automatic_selection_scoring import (
     uses_layered_score,
     uses_model_rank,
     uses_model_quality,
+    uses_midlarge_quality,
     validate_config,
+    _ST_NAME_RE,
 )
 from backend.app.quant.tushare_factor_service import (
     MAX_SYNC_FACTORS,
@@ -90,6 +93,7 @@ def sync_automatic_selection_data() -> dict[str, Any]:
         repository.ensure_model_rank_strategy()
         repository.ensure_layered_strategy()
         repository.ensure_model_quality_strategy()
+        repository.ensure_midlarge_quality_strategy()
         strategies = [
             repository.strategy_to_dict(row)
             for row in repository.active_strategy_models()
@@ -187,6 +191,7 @@ def run_automatic_selection_cycle(
         repository.ensure_model_rank_strategy()
         repository.ensure_layered_strategy()
         repository.ensure_model_quality_strategy()
+        repository.ensure_midlarge_quality_strategy()
         strategies = [repository.strategy_to_dict(row) for row in repository.active_strategy_models()]
         if not strategies:
             raise RuntimeError("没有启用的正式、挑战者或影子策略")
@@ -229,6 +234,11 @@ def run_automatic_selection_cycle(
                     factor_values.get(MODEL_RANK_FEATURE, {}),
                     diagnostics=summary["financial_sources"],
                 )
+            midlarge_excluded: dict[str, str] = {}
+            if _any_uses(strategies, uses_midlarge_quality):
+                factor_values[MIDLARGE_QUALITY_FEATURE], midlarge_excluded = _load_midlarge_quality_scores(
+                    target_trade_date, catalog,
+                )
             layered_version: str | None = None
             if _any_uses(strategies, uses_layered_score):
                 # 要在模型排名之后：分层打分的时机层用当天存好的模型信号。没算出来同样是空字典，
@@ -244,11 +254,14 @@ def run_automatic_selection_cycle(
             for row in rows:
                 if row["symbol"] in quality_excluded_symbols:
                     row["model_quality_excluded"] = True
+                if row["symbol"] in midlarge_excluded:
+                    row["midlarge_excluded_reason"] = midlarge_excluded[row["symbol"]]
             summary.update({
                 "snapshot_rows_inserted": snapshot_count,
                 "catalog_count": len(catalog),
                 "factor_cache": {
-                    "requested": factor_ids + [key for key in (MODEL_RANK_FEATURE, LAYERED_FEATURE, MODEL_QUALITY_FEATURE) if key in factor_values],
+                    "requested": factor_ids + [key for key in (MODEL_RANK_FEATURE, LAYERED_FEATURE, MODEL_QUALITY_FEATURE, MIDLARGE_QUALITY_FEATURE) if key in factor_values],
+                    **({"midlarge_excluded": midlarge_excluded} if MIDLARGE_QUALITY_FEATURE in factor_values else {}),
                     **({"quality_excluded_symbols": sorted(quality_excluded_symbols)}
                        if MODEL_QUALITY_FEATURE in factor_values else {}),
                     # 分层打分的代码还会改，记下当天用的是哪一版
@@ -521,6 +534,137 @@ def _load_model_quality_scores(
     if diagnostics is not None:
         diagnostics.update(financial_diagnostics)
     return {symbol: value for symbol, value in scores.items() if symbol not in excluded}, excluded
+
+
+def _load_midlarge_quality_scores(
+    target_trade_date: str, catalog: list[dict[str, Any]],
+) -> tuple[dict[str, float], dict[str, str]]:
+    """完整在册截面计算市值分位；仅本地数据和七项透明指标，不读取模型文件。
+
+    数据源异常时本挑战者不出分，其他策略继续。与冻结研究共用特征和分位合成，
+    市值分母按线上约定先于资历/成交过滤；这不是 ML2 的终测或 ML4 的线上验证。
+    """
+    try:
+        return _midlarge_quality_from_local(target_trade_date, catalog)
+    except Exception:
+        logger.warning("中大盘挑战者本地数据不可用，暂停本方案", exc_info=True)
+        return {}, {str(item["symbol"]): "midlarge_source_unavailable" for item in catalog}
+
+
+def _midlarge_quality_from_local(
+    trade_date: str, catalog: list[dict[str, Any]],
+) -> tuple[dict[str, float], dict[str, str]]:
+    import numpy as np
+    import pandas as pd
+    from backend.app.core.models import StockEventSignal, StockFinancialPit
+    from backend.app.market.event_signal_sync import VETO_POLARITY
+    from backend.app.market.financial_pit_sync import load_pit_factor_metrics
+    from backend.app.quant import research_midlarge_selection as midlarge
+    from backend.app.quant.research_panel import A_SHARE, financial_pit_arrays
+    from backend.app.shadow.rank_signal import WINDOW_DAYS, panel_from_rows
+
+    by_symbol = {str(item["symbol"]): item for item in catalog}
+    codes = sorted(by_symbol)
+    excluded = {code: "midlarge_source_unavailable" for code in codes}
+    days = load_local_history_trade_dates(end_inclusive=trade_date, limit=WINDOW_DAYS)
+    if not days or days[-1] != trade_date or not codes:
+        return {}, excluded
+    since = (datetime.strptime(trade_date, "%Y%m%d") - timedelta(days=30)).strftime("%Y%m%d")
+    # 当日目录已冻结 Instrument.industry；残差与行业限额必须用同一份行业证据。
+    industries = {code: by_symbol[code].get("industry") for code in codes}
+    basics, records, bar_rows, event_veto = {}, [], [], set()
+    normalized_date = func.replace(DailyBar.trade_date, "-", "")
+    with SessionLocal() as db:
+        for batch in _chunks(codes, 500):
+            basics.update({row.symbol: row for row in db.scalars(select(StockDailyBasic).where(
+                StockDailyBasic.symbol.in_(batch), StockDailyBasic.trade_date == trade_date,
+            )).all()})
+            event_veto.update(db.scalars(select(StockEventSignal.symbol).where(
+                StockEventSignal.symbol.in_(batch), StockEventSignal.ann_date >= since,
+                StockEventSignal.ann_date <= trade_date, StockEventSignal.polarity == VETO_POLARITY,
+            )).all())
+            for row in db.scalars(select(StockFinancialPit).where(
+                StockFinancialPit.symbol.in_(batch), StockFinancialPit.ann_date <= trade_date,
+            ).order_by(StockFinancialPit.ann_date, StockFinancialPit.end_date, StockFinancialPit.id)).all():
+                records.append({"ts_code": row.symbol, "ann_date": row.ann_date, "end_date": row.end_date,
+                                "roe": row.roe, "debt_to_assets": row.debt_to_assets,
+                                "q_profit_yoy": row.q_profit_yoy, "netprofit_yoy": row.netprofit_yoy})
+            bar_rows.extend(db.execute(select(
+                DailyBar.symbol, normalized_date, DailyBar.open, DailyBar.high, DailyBar.low,
+                DailyBar.close, DailyBar.pre_close, DailyBar.volume, DailyBar.amount,
+            ).where(DailyBar.symbol.in_(batch), normalized_date >= days[0], normalized_date <= trade_date,
+                    DailyBar.source == "tushare").order_by(DailyBar.id)).all())
+        quarterly_symbols = {row["ts_code"] for row in records}
+        fallback: dict[str, dict[str, Any]] = {}
+        for batch in _chunks([code for code in codes if code not in quarterly_symbols], 500):
+            fallback.update(load_pit_factor_metrics(
+                db, as_of_date=trade_date, symbols=batch, factor_names=("debt_asset_ratio", "roe_ttm"),
+            ))
+
+    registered = np.array([
+        bool(A_SHARE.fullmatch(code)) and str(by_symbol[code].get("list_status") or "").upper() == "L"
+        and not _ST_NAME_RE.search(str(by_symbol[code].get("name") or "").strip().upper())
+        for code in codes
+    ])
+    mv = np.array([_finite_float(getattr(basics.get(code), "total_mv", None)) or np.nan for code in codes])
+    # 分母包含资历不足、停牌、低流动性及风险股；随后排除它们不移动市值边界。
+    mv_pct = pd.Series(np.where(registered & (mv > 0), mv, np.nan)).rank(pct=True).to_numpy()
+    cap_ok = np.isfinite(mv_pct) & (mv_pct >= .60)
+    for j, code in enumerate(codes):
+        if not registered[j]:
+            excluded[code] = "not_midlarge_universe"
+        elif not np.isfinite(mv_pct[j]):
+            excluded[code] = "daily_basic_missing"
+        elif not cap_ok[j]:
+            excluded[code] = "not_midlarge_cap"
+        else:
+            excluded[code] = "midlarge_signal_insufficient"
+
+    turnover = {code: row.turnover_rate_f for code, row in basics.items() if row.turnover_rate_f is not None}
+    panel, _ = panel_from_rows(days, codes, bar_rows, turnover, set())
+    shape = (len(days), len(codes))
+    for name in ("total_mv", "circ_mv", "pe_ttm", "pb"):
+        values = np.full(shape, np.nan, dtype=np.float32)
+        values[-1] = [np.nan if (v := _finite_float(getattr(basics.get(code), name, None))) is None else v
+                      for code in codes]
+        panel._arrays[("daily_basic", name)] = values
+    pit = financial_pit_arrays(days, codes, records)
+    for j, code in enumerate(codes):
+        if code in fallback:
+            for name in ("roe", "debt_to_assets"):
+                value = _finite_float(fallback[code].get(name))
+                if value is not None:
+                    pit[name][-1, j] = value
+            # 原因子没有利润同比历史，不能用 delta_roe 冒充利润加速度。
+    risk = ((pit["debt_to_assets"][-1] > 85.0) & (pit["roe"][-1] < 0))
+    risk |= np.array([code in event_veto for code in codes])
+    for j, code in enumerate(codes):
+        if cap_ok[j] and risk[j]:
+            excluded[code] = "quality_risk_veto"
+
+    valid = midlarge.valid_bars(panel)
+    age = (pd.Timestamp(trade_date) - pd.to_datetime(
+        pd.Series([by_symbol[code].get("list_date") for code in codes]), errors="coerce",
+    )).dt.days.to_numpy()
+    adv = pd.DataFrame(panel.field("daily", "amount")).rolling(20, min_periods=20).mean().to_numpy()
+    members = np.zeros(shape, dtype=bool)
+    members[-1] = cap_ok & ~risk & (age >= 180) & valid[-1] & (valid.sum(axis=0) >= 60) & (adv[-1] >= 50_000)
+    for j in np.flatnonzero(cap_ok & ~risk):
+        if not age[j] >= 180:
+            excluded[codes[j]] = "listing_too_short"
+        elif not valid[-1, j]:
+            excluded[codes[j]] = "target_bar_missing"
+        elif valid[:, j].sum() < 60:
+            excluded[codes[j]] = "midlarge_history_insufficient"
+        elif not np.isfinite(adv[-1, j]):
+            excluded[codes[j]] = "history_insufficient"
+        elif adv[-1, j] < 50_000:
+            excluded[codes[j]] = "liquidity_low"
+    _, groups = np.unique([str(industries.get(code) or "未知行业") for code in codes], return_inverse=True)
+    features = midlarge.compute_features(panel, members, np.broadcast_to(groups, shape), pit)
+    values = midlarge.composite_scores(features, members)[-1]
+    scores = {code: float(values[j]) for j, code in enumerate(codes) if np.isfinite(values[j])}
+    return scores, {code: reason for code, reason in excluded.items() if code not in scores}
 
 
 def _infer_model_quality_ranks(trade_date: str, path: Path) -> dict[str, float]:

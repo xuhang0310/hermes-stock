@@ -22,6 +22,7 @@ SCORING_IMPLEMENTATION_VERSION = "forward-selection-v5"
 MODEL_RANK_FEATURE = "model_rank"
 MODEL_QUALITY_STRATEGY_KEY = "model-quality-30"
 MODEL_QUALITY_FEATURE = "model_quality"
+MIDLARGE_QUALITY_FEATURE = "midlarge_quality"
 LAYERED_STRATEGY_KEY = "layered-swing-30"
 # 量化选股（L1–L7）波段档的总分，被它的排雷和否决排除的股票没有分，见 docs/quant-selection.md
 LAYERED_FEATURE = "layered_swing"
@@ -87,6 +88,14 @@ MODEL_QUALITY_STRATEGY_CONFIG: dict[str, Any] = {
     "feature_weights": {MODEL_QUALITY_FEATURE: 1.0},
     "constraints": {"max_per_industry": 4, "max_per_market_cap_bucket": 0},
 }
+MIDLARGE_QUALITY_STRATEGY_CONFIG: dict[str, Any] = {
+    **copy.deepcopy(MODEL_RANK_STRATEGY_CONFIG),
+    "min_avg_amount": 50_000.0,  # 千元，即 5000 万元
+    "feature_weights": {MIDLARGE_QUALITY_FEATURE: 1.0},
+    "constraints": {"max_per_industry": 4, "max_per_market_cap_bucket": 0},
+    "rebalance": {"every_days": 20, "hold_rank_multiple": 2.0},
+    "quality": {**DEFAULT_STRATEGY_CONFIG["quality"], "min_eligible_count": 400},
+}
 OPTIONAL_CONFIG_KEYS = {"rebalance"}
 
 _ST_NAME_RE = re.compile(r"^(?:S\*ST|\*ST|SST|ST)", re.IGNORECASE)
@@ -99,6 +108,7 @@ _BASE_FEATURES = {
     "low_volatility_20",
     MODEL_RANK_FEATURE,
     MODEL_QUALITY_FEATURE,
+    MIDLARGE_QUALITY_FEATURE,
     LAYERED_FEATURE,
 }
 
@@ -260,6 +270,10 @@ def uses_model_quality(config: dict[str, Any]) -> bool:
     return abs(float((config.get("feature_weights") or {}).get(MODEL_QUALITY_FEATURE) or 0.0)) > 1e-12
 
 
+def uses_midlarge_quality(config: dict[str, Any]) -> bool:
+    return abs(float((config.get("feature_weights") or {}).get(MIDLARGE_QUALITY_FEATURE) or 0.0)) > 1e-12
+
+
 def uses_layered_score(config: dict[str, Any]) -> bool:
     return abs(float((config.get("feature_weights") or {}).get(LAYERED_FEATURE) or 0.0)) > 1e-12
 
@@ -268,7 +282,8 @@ def _requires_valuation(config: dict[str, Any]) -> bool:
     """纯模型排名的策略不剔除亏损股（回测没有剔除），分层打分自己在基本面层处理亏损；其余策略照旧。"""
     weights = config.get("feature_weights") or {}
     uses_value = any(abs(float(weights.get(key) or 0.0)) > 1e-12 for key in _VALUE_FEATURES)
-    return uses_value or not (uses_model_rank(config) or uses_layered_score(config) or uses_model_quality(config))
+    return uses_value or not (uses_model_rank(config) or uses_layered_score(config) or uses_model_quality(config)
+                             or uses_midlarge_quality(config))
 
 
 def rebalance_state(
@@ -316,6 +331,7 @@ def build_candidates(
     require_valuation = _requires_valuation(config)
     model_rank_required = uses_model_rank(config)
     quality_required = uses_model_quality(config)
+    midlarge_required = uses_midlarge_quality(config)
     quality_excluded = set(quality_excluded_symbols)
     layered_required = uses_layered_score(config)
     candidates: list[dict[str, Any]] = []
@@ -443,6 +459,15 @@ def build_candidates(
                 exclusions.append("model_rank_missing")
             else:
                 factor_values[MODEL_QUALITY_FEATURE] = quality_score
+        if midlarge_required:
+            midlarge_score = _finite(supplied_factors.get(MIDLARGE_QUALITY_FEATURE))
+            reason = row.get("midlarge_excluded_reason")
+            if reason:
+                exclusions.append(str(reason))
+            elif midlarge_score is None:
+                exclusions.append("midlarge_signal_insufficient")
+            else:
+                factor_values[MIDLARGE_QUALITY_FEATURE] = midlarge_score
         if layered_required:
             layered_score = _finite(supplied_factors.get(LAYERED_FEATURE))
             if layered_score is None:
@@ -609,7 +634,10 @@ def score_candidates(
     previous = sorted({str(symbol) for symbol in previous_selected or []})
     if rule and rebalance is not None and previous:
         if not rebalance.get("due"):
-            _keep_previous(eligible, previous)
+            _keep_previous(eligible, previous, max_industry=(
+                int((config.get("constraints") or {}).get("max_per_industry") or 0)
+                if uses_midlarge_quality(config) else 0
+            ))
             return candidates
         keep_within = int(math.floor(int(config["top_n"]) * float(rule["hold_rank_multiple"])))
         _select_top_n(eligible, config, held=previous, keep_within_rank=keep_within)
@@ -618,12 +646,26 @@ def score_candidates(
     return candidates
 
 
-def _keep_previous(eligible: list[dict[str, Any]], previous: list[str]) -> None:
+def _keep_previous(eligible: list[dict[str, Any]], previous: list[str], *, max_industry: int = 0) -> None:
     """不换仓的日子沿用上次名单。已经不合格的（停牌、变 ST、成交不足）不再算入选，空位等下次换仓补。"""
     keep = set(previous)
     selected = [item for item in eligible if item["symbol"] in keep]
     for item in eligible:
         item["constraint_codes"] = []
+    if max_industry:
+        # 中大盘挑战者持有日也遵守硬行业上限；行业变更造成超额时留排名靠前的旧成员，不补位。
+        counts: Counter[str] = Counter()
+        retained = []
+        for item in sorted(selected, key=lambda row: (int(row["rank"]), str(row["symbol"]))):
+            industry = _text_or_none(item.get("industry"))
+            if not industry:
+                item["constraint_codes"] = ["industry_missing"]
+            elif counts[industry] >= max_industry:
+                item["constraint_codes"] = ["industry_limit"]
+            else:
+                counts[industry] += 1
+                retained.append(item)
+        selected = retained
     for item in selected:
         item["selected"] = True
     weight = 1.0 / len(selected) if selected else None

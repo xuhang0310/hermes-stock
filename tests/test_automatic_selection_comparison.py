@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event, select
+from sqlalchemy import create_engine, event, insert, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -20,6 +20,7 @@ from backend.app.core.database import Base
 from backend.app.core.models import (
     AutomaticSelectionCandidate as Candidate, AutomaticSelectionRun as Run,
     AutomaticSelectionEvaluation as Evaluation, AutomaticSelectionStrategy as Strategy,
+    DailyBar, Instrument, StockDailyBasic, TushareFactorValue,
     MarketRegimeDaily, StockEventSignal, StockFinancialPit, User,
 )
 from backend.app.quant import automatic_selection_api as api
@@ -240,6 +241,219 @@ class ComparisonTests(unittest.TestCase):
             db.commit()
         self.assertFalse(repo.ensure_model_quality_strategy()["enabled"])
 
+    def test_midlarge_registration_preserves_defaults_and_all_config_hashes(self):
+        repo.ensure_default_strategy()
+        model = repo.ensure_model_rank_strategy()
+        self.add_run(model["id"], "20261204", ["600001.SH"], eval_status="pending")
+        before = repo.display_strategy()
+        self.assertEqual(before["strategy_key"], "model-rank-30")
+        first = repo.ensure_midlarge_quality_strategy()
+        self.assertEqual(repo.ensure_midlarge_quality_strategy()["id"], first["id"])
+        self.assertEqual(repo.display_strategy(), before)
+        self.assertEqual(first["strategy_key"], "midlarge-quality-30")
+        self.assertEqual(first["lifecycle_state"], "challenger")
+        self.assertEqual(first["name"], "中大盘价值低波前 30（挑战者，未验证）")
+        with self.session() as db:
+            db.get(Strategy, first["id"]).enabled = False
+            db.commit()
+        self.assertFalse(repo.ensure_midlarge_quality_strategy()["enabled"])
+        expected = [
+            "8cd5c7faa5fa2c9699f36b4b5b519ca1c7bdc2b3fb4eecbd5145b4fb9c8d7420",
+            "6f6d6790b5965c0669b3bdd3c6ea739d0676b76d8c949921ad113b45582a713b",
+            "0d21d5d40a6f1130f6151ac354ce5fda27b5307e1394884f1da6f5ed9b71597b",
+            "92bf555c2c1409fe2b51ba4d8884fe216ce040db43df2c87a3d454e4e42287ab",
+        ]
+        for config, hash_ in zip((s.DEFAULT_STRATEGY_CONFIG, s.MODEL_RANK_STRATEGY_CONFIG,
+                                 s.LAYERED_STRATEGY_CONFIG, s.MODEL_QUALITY_STRATEGY_CONFIG), expected):
+            self.assertEqual(s.config_hash(s.validate_config(config)), hash_)
+        self.assertEqual(s.SCORING_IMPLEMENTATION_VERSION, "forward-selection-v5")
+        for raw_config in (s.DEFAULT_STRATEGY_CONFIG, s.MODEL_RANK_STRATEGY_CONFIG,
+                           s.LAYERED_STRATEGY_CONFIG, s.MODEL_QUALITY_STRATEGY_CONFIG):
+            config = s.validate_config(raw_config)
+            rows = _pool()
+            before = s.fingerprint_payload(s.build_candidates(rows, config, target_trade_date=TARGET_DATE), config, TARGET_DATE)
+            for row in rows:
+                row["midlarge_excluded_reason"] = "not_midlarge_cap"
+                row["factor_values"]["midlarge_quality"] = .5
+            self.assertEqual(s.fingerprint_payload(s.build_candidates(rows, config, target_trade_date=TARGET_DATE), config, TARGET_DATE), before)
+
+    def _midlarge_inputs(self, count=1100):
+        import math
+        import pandas as pd
+        days = pd.bdate_range(end="2026-12-04", periods=130).strftime("%Y%m%d").tolist()
+        catalog = [dict(symbol=f"{600000+j:06}.SH", name=f"样本{j}", market="主板",
+                        list_status="L", list_date="20100101", industry=f"行业{j%12}")
+                   for j in range(count)]
+        bars, basics, financials = [], [], []
+        for j, item in enumerate(catalog):
+            sym = item["symbol"]
+            basics.append(dict(symbol=sym, trade_date=days[-1], total_mv=(j+1)*100_000.,
+                               circ_mv=(j+1)*80_000., turnover_rate_f=1+j/count, pe_ttm=10+j/count, pb=1.))
+            for end, ann, growth in (("20260630", "20260828", 10.), ("20260930", "20261030", 20.)):
+                financials.append(dict(symbol=sym, end_date=end, ann_date=ann,
+                                       roe=5+j/count, debt_to_assets=40., q_profit_yoy=growth+j/count))
+            for i, day in enumerate(days):
+                close = 10+i*.01+math.sin(i*.3+j)*.1
+                bars.append(dict(symbol=sym, trade_date=day, open=close, high=close+.1,
+                                 low=close-.1, close=close, pre_close=close-.01,
+                                 volume=1000+i*10+j, amount=100_000., source="tushare"))
+        with self.session() as db:
+            db.execute(insert(Instrument), [{**item, "type": "stock"} for item in catalog])
+            db.execute(insert(StockDailyBasic), basics)
+            db.execute(insert(StockFinancialPit), financials)
+            for start in range(0, len(bars), 5000):
+                db.execute(insert(DailyBar), bars[start:start+5000])
+            db.commit()
+        return days, catalog
+
+    def test_midlarge_full_pool_cycle_and_unvalidated_views(self):
+        from contextlib import nullcontext
+        from collections import Counter
+        days, catalog = self._midlarge_inputs()
+        strategy = repo.ensure_midlarge_quality_strategy()
+        # Disable the other registered strategies; this cycle must not load their signals.
+        for ensure in (repo.ensure_default_strategy, repo.ensure_model_rank_strategy,
+                       repo.ensure_layered_strategy, repo.ensure_model_quality_strategy):
+            other = ensure()
+            with self.session() as db:
+                db.get(Strategy, other["id"]).enabled = False
+                db.commit()
+        adj = {(item["symbol"], day): 1. for item in catalog for day in days}
+        with patch.object(service, "_selection_lock", nullcontext), \
+             patch.object(service, "update_due_evaluations", return_value={}), \
+             patch.object(service, "_completed_ingestion_evidence", return_value={}), \
+             patch.object(service, "_refresh_layered_snapshots", return_value={}), \
+             patch.object(service, "_explain_completed_runs"), \
+             patch.object(service, "local_selection_cache_status", return_value={
+                 "ready": True, "expected_trade_date": days[-1], "expected_history_dates": days[-21:]}), \
+             patch.object(repo, "latest_stock_snapshots", return_value=catalog), \
+             patch.object(service, "load_local_history_trade_dates", return_value=days), \
+             patch.object(service, "load_local_adj_factors", return_value=adj), \
+             patch.object(service, "_load_model_ranks", side_effect=AssertionError("no trees")):
+            result = service.run_automatic_selection_cycle(trigger_type="test")
+        self.assertEqual(result["completed_count"], 1, [(r["status"], r.get("quality_gate")) for r in result["runs"]])
+        run = result["runs"][0]
+        self.assertEqual(run["eligible_count"], 441)  # Discrete pct=.60 is included.
+        with self.session() as db:
+            candidates = db.scalars(select(Candidate).where(Candidate.run_id == run["run_id"])).all()
+        small = [c for c in candidates if c.symbol < "600659.SH"]
+        self.assertEqual(len(small), 659)
+        self.assertTrue(all(not c.eligible and "not_midlarge_cap" in c.exclusion_codes_json for c in small))
+        picks = [c for c in candidates if c.selected]
+        self.assertEqual(len(picks), 30)
+        self.assertTrue(all(c.symbol >= "600659.SH" for c in picks))
+        self.assertLessEqual(max(Counter(c.industry for c in picks).values()), 4)
+        self.assertEqual(run["sync_summary"]["rebalance"]["every_days"], 20)
+        daily = p.daily_view(strategy_id=strategy["id"])
+        self.assertEqual(daily["strategy"]["validation_status"], "unvalidated")
+        self.assertIsNone(daily["regime_cap"])
+        self.assertIsNone(daily["operation"]["basket"])
+        comparison = p.strategy_comparison()["strategies"][0]
+        self.assertEqual(comparison["validation_status"], "unvalidated")
+        self.assertEqual(comparison["rebalance_every_days"], 20)
+        for payload in (daily, comparison, p.method_view(strategy["config"])):
+            content = json.dumps(payload, ensure_ascii=False)
+            for forbidden in ("买入", "动手", "经过实证校准", "经过验证"):
+                self.assertNotIn(forbidden, content)
+        self.assertIn("0.28", p.method_view(strategy["config"])["scoring"])
+
+    def test_midlarge_loader_boundaries_pit_veto_and_missing_factors(self):
+        days, catalog = self._midlarge_inputs(100)
+        # Rank all registered non-ST stocks before the 180-day/liquidity filters.
+        catalog[-1]["list_date"] = "20261201"
+        catalog[-2]["name"] = "ST样本"
+        catalog[94]["name"] = "TEST科技"  # ST away from the risk prefix is not an ST flag.
+        catalog.append({**catalog[0], "symbol": "600100.SH"})  # Missing basic must not enter cap denominator.
+        with self.session() as db:
+            db.add(StockEventSignal(symbol=catalog[97]["symbol"], ann_date="20261104",
+                   event_type="investigation", severity="critical", polarity="veto",
+                   title="风险", content_hash="midlarge-veto"))
+            db.add(StockEventSignal(symbol=catalog[96]["symbol"], ann_date="20261103",
+                   event_type="investigation", severity="critical", polarity="veto",
+                   title="过期风险", content_hash="old-veto"))
+            for j, end, ann, debt, roe in ((95,"20260930","20261101",86,-1),
+                                          (94,"20260930","20261205",90,-2),
+                                          (93,"20260331","20261204",90,-2)):
+                db.add(StockFinancialPit(symbol=catalog[j]["symbol"], end_date=end, ann_date=ann,
+                                         debt_to_assets=debt, roe=roe))
+            # Lacking PE, turnover and both PIT signals leaves fewer than five factors.
+            sym = catalog[92]["symbol"]
+            for record in db.scalars(select(StockFinancialPit).where(StockFinancialPit.symbol == sym)):
+                db.delete(record)
+            basic = db.scalar(select(StockDailyBasic).where(StockDailyBasic.symbol == sym))
+            basic.pe_ttm, basic.turnover_rate_f = None, None
+            # Negative valuation alone is not a blanket exclusion.
+            basic = db.scalar(select(StockDailyBasic).where(StockDailyBasic.symbol == catalog[91]["symbol"]))
+            basic.pe_ttm, basic.pb = -1, -1
+            # Dated fallback has percentage-ratio units and never supplies profit acceleration.
+            for j in (90, 89):
+                for record in db.scalars(select(StockFinancialPit).where(StockFinancialPit.symbol == catalog[j]["symbol"])):
+                    db.delete(record)
+                for name, value in (("debt_asset_ratio", .86), ("roe_ttm", -.01)):
+                    db.add(TushareFactorValue(symbol=catalog[j]["symbol"], factor_name=name,
+                        factor_value=value, trade_date="20261204" if j == 90 else "20261205"))
+            db.add(TushareFactorValue(symbol=catalog[92]["symbol"], factor_name="delta_roe",
+                                     factor_value=999, trade_date="20261204"))
+            for j, amount in ((88, 49999.), (87, 50000.)):
+                for record in db.scalars(select(DailyBar).where(DailyBar.symbol == catalog[j]["symbol"],
+                                                                DailyBar.trade_date >= days[-20])):
+                    record.amount = amount
+            db.commit()
+        with patch.object(service, "load_local_history_trade_dates", return_value=days):
+            scores, excluded = service._load_midlarge_quality_scores(days[-1], catalog)
+        self.assertIn(catalog[59]["symbol"], scores)
+        self.assertEqual(excluded[catalog[58]["symbol"]], "not_midlarge_cap")
+        for j in (97, 95, 90):
+            self.assertEqual(excluded[catalog[j]["symbol"]], "quality_risk_veto")
+        for j in (96, 94, 93, 91, 89, 87):
+            self.assertIn(catalog[j]["symbol"], scores)
+        self.assertEqual(excluded[catalog[92]["symbol"]], "midlarge_signal_insufficient")
+        self.assertNotIn(catalog[99]["symbol"], scores)
+        self.assertNotIn(catalog[98]["symbol"], scores)
+        self.assertEqual(excluded[catalog[88]["symbol"]], "liquidity_low")
+        self.assertEqual(excluded["600100.SH"], "daily_basic_missing")
+
+    def test_midlarge_input_failure_is_closed_and_does_not_escape_loader(self):
+        with patch.object(service, "SessionLocal", side_effect=RuntimeError("missing local source")), \
+             patch.object(service, "load_local_history_trade_dates", return_value=["20261204"]), \
+             self.assertLogs(service.logger, level="WARNING"):
+            scores, excluded = service._load_midlarge_quality_scores("20261204", [{"symbol":"600001.SH"}])
+        self.assertEqual(scores, {})
+        self.assertEqual(excluded, {"600001.SH": "midlarge_source_unavailable"})
+
+    def test_midlarge_snapshot_industry_and_distinct_history_exclusion(self):
+        days, catalog = self._midlarge_inputs(100)
+        with patch.object(service, "load_local_history_trade_dates", return_value=days):
+            first, _ = service._load_midlarge_quality_scores(days[-1], catalog)
+            with self.session() as db:
+                for record in db.scalars(select(Instrument)):
+                    record.industry = "后来变更的行业"
+                db.commit()
+            same_snapshot, _ = service._load_midlarge_quality_scores(days[-1], catalog)
+            self.assertEqual(first, same_snapshot)
+            with self.session() as db:
+                for record in db.scalars(select(DailyBar).where(
+                    DailyBar.symbol == catalog[-1]["symbol"], DailyBar.trade_date < days[-59],
+                )):
+                    db.delete(record)
+                db.commit()
+            scores, excluded = service._load_midlarge_quality_scores(days[-1], catalog)
+        self.assertNotIn(catalog[-1]["symbol"], scores)
+        self.assertEqual(excluded[catalog[-1]["symbol"]], "midlarge_history_insufficient")
+
+    def test_midlarge_short_history_has_its_own_reason(self):
+        days, catalog = self._midlarge_inputs(100)
+        with self.session() as db:
+            for record in db.scalars(select(DailyBar).where(
+                DailyBar.symbol == catalog[-1]["symbol"], DailyBar.trade_date < days[-59],
+            )):
+                db.delete(record)
+            db.commit()
+        with patch.object(service, "load_local_history_trade_dates", return_value=days):
+            scores, excluded = service._load_midlarge_quality_scores(days[-1], catalog)
+        self.assertNotIn(catalog[-1]["symbol"], scores)
+        self.assertEqual(excluded[catalog[-1]["symbol"]], "midlarge_history_insufficient")
+
     def test_quality_risks_use_disclosure_date_latest_period_and_event_window(self):
         self.assertTrue(hasattr(service, "_load_model_quality_scores"))
         symbols = [f"60000{i}.SH" for i in range(1, 7)]
@@ -330,6 +544,62 @@ class ComparisonTests(unittest.TestCase):
 
 
 class QualityScoringTests(unittest.TestCase):
+    def test_midlarge_hold_day_industry_reclassification_keeps_cap_without_filling(self):
+        config = s.validate_config(s.MIDLARGE_QUALITY_STRATEGY_CONFIG)
+        rows = []
+        for j in range(6):
+            row = _row(f"600{j:03}.SH", None, industry="同一行业" if j<5 else "其他行业",
+                       factor_values={"midlarge_quality": j/10})
+            for bar in row["history"]:
+                bar["amount"] = 60000.
+            rows.append(row)
+        candidates = s.build_candidates(rows, config, target_trade_date=TARGET_DATE)
+        s.score_candidates(candidates, config, previous_selected=[r["symbol"] for r in rows[:5]],
+                           rebalance={"due": False})
+        self.assertEqual({c["symbol"] for c in candidates if c["selected"]},
+                         {r["symbol"] for r in rows[1:5]})
+        self.assertIn("industry_limit", candidates[0]["constraint_codes"])
+
+    def test_midlarge_config_exclusions_and_twenty_day_membership(self):
+        import pandas as pd
+        config = s.validate_config(s.MIDLARGE_QUALITY_STRATEGY_CONFIG)
+        self.assertEqual(config["quality"], {**s.DEFAULT_STRATEGY_CONFIG["quality"], "min_eligible_count": 400})
+        self.assertEqual((config["top_n"], config["min_listing_days"], config["min_avg_amount"]), (30,180,50000.))
+        self.assertEqual(config["rebalance"], {"every_days":20,"hold_rank_multiple":2.})
+        self.assertEqual((config["winsor_lower"], config["winsor_upper"]), (0.,1.))
+        dates = pd.bdate_range(end=TARGET_DATE, periods=22).strftime("%Y%m%d").tolist()
+        initial = []
+        for j in range(100):
+            row = _row(f"600{j:03}.SH", None, industry=f"行业{j%10}", pe_ttm=-1, pb=-1,
+                       factor_values={"midlarge_quality": j/100})
+            for bar in row["history"]:
+                bar["amount"] = 60000.
+            initial.append(row)
+        candidates = s.build_candidates(initial, config, target_trade_date=TARGET_DATE)
+        self.assertTrue(all(c["eligible"] for c in candidates))
+        s.score_candidates(candidates, config)
+        previous = {c["symbol"] for c in candidates if c["selected"]}
+        shifted = copy.deepcopy(initial)
+        for row in shifted:
+            row["factor_values"]["midlarge_quality"] = 1-row["factor_values"]["midlarge_quality"]
+        hold = s.rebalance_state(config, previous_anchor=dates[2], expected_dates=dates[-21:], target_trade_date=TARGET_DATE)
+        self.assertFalse(hold["due"])
+        candidates = s.build_candidates(shifted, config, target_trade_date=TARGET_DATE)
+        s.score_candidates(candidates, config, previous_selected=previous, rebalance=hold)
+        self.assertEqual({c["symbol"] for c in candidates if c["selected"]}, previous)
+        due = s.rebalance_state(config, previous_anchor=dates[1], expected_dates=dates[-21:], target_trade_date=TARGET_DATE)
+        self.assertTrue(due["due"])
+        candidates = s.build_candidates(shifted, config, target_trade_date=TARGET_DATE)
+        s.score_candidates(candidates, config, previous_selected=previous, rebalance=due)
+        self.assertNotEqual({c["symbol"] for c in candidates if c["selected"]}, previous)
+        for i, reason in enumerate(("not_midlarge_cap", "quality_risk_veto", "midlarge_signal_insufficient")):
+            shifted[i]["midlarge_excluded_reason"] = reason
+        shifted[3]["factor_values"] = {}
+        candidates = s.build_candidates(shifted, config, target_trade_date=TARGET_DATE)
+        for i, reason in enumerate(("not_midlarge_cap", "quality_risk_veto", "midlarge_signal_insufficient", "midlarge_signal_insufficient")):
+            self.assertFalse(candidates[i]["eligible"])
+            self.assertEqual(candidates[i]["exclusion_codes"], [reason])
+
     def test_quality_veto_missing_scores_and_coverage(self):
         self.assertTrue(hasattr(s, "MODEL_QUALITY_STRATEGY_CONFIG"))
         config = copy.deepcopy(s.MODEL_QUALITY_STRATEGY_CONFIG)

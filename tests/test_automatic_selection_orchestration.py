@@ -40,6 +40,7 @@ class AutomaticSelectionOrchestrationTests(unittest.TestCase):
         self.guard.start()
         self.addCleanup(self.guard.stop)
         self.mock(repository, "ensure_model_quality_strategy")
+        self.mock(repository, "ensure_midlarge_quality_strategy")
 
     def mock(self, obj, name, **kwargs):
         replacement = patch.object(obj, name, **kwargs)
