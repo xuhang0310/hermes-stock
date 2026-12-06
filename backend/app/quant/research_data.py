@@ -108,6 +108,41 @@ _QUARTER_ENDS = ("0331", "0630", "0930", "1231")
 INDEX_CODES = ("000300.SH", "000001.SH", "399001.SZ", "399006.SZ", "000905.SH", "000852.SH")
 INDEX_FIELDS = "ts_code,trade_date,open,high,low,close,pre_close,vol,amount"
 _PAGE_SIZE = 5000
+SW_INDUSTRY_FIELDS = "ts_code,l1_code,l1_name,l2_code,l2_name,in_date,out_date,is_new"
+
+
+def pull_sw_industry_pit(call: Caller, out: Path) -> Path:
+    """Fetch both current and historical SW2021 memberships, once, atomically.
+
+    This is a file-only helper: no settings, database, or production connection.
+    A failed page never publishes a partial table; an existing table is immutable.
+    """
+    target = out / "sw_industry_pit.tsv.gz"
+    if target.exists():
+        return target
+    industries = call("index_classify", {"level": "L1", "src": "SW2021"}, "index_code,industry_name")
+    if not industries:
+        raise ValueError("SW2021 industry list is empty")
+    unique = set()
+    for code in sorted({str(row[0]) for row in industries}):
+        for status in ("Y", "N"):
+            offset = 0
+            previous = None
+            while True:
+                page = call("index_member_all", {"l1_code": code, "is_new": status,
+                            "limit": _PAGE_SIZE, "offset": offset}, SW_INDUSTRY_FIELDS)
+                normalized = tuple(tuple("" if x is None else str(x) for x in row) for row in page)
+                if normalized and normalized == previous:
+                    raise ValueError("SW membership pagination did not advance")
+                unique.update(normalized)
+                if len(page) < _PAGE_SIZE:
+                    break
+                previous = normalized
+                offset += _PAGE_SIZE
+    if not unique:
+        raise ValueError("SW2021 membership table is empty")
+    _write_table(target, SW_INDUSTRY_FIELDS, sorted(unique))
+    return target
 
 
 def report_quarters(start: str, end: str) -> list[str]:
@@ -293,6 +328,9 @@ class Puller:
 
         calendar = self.call("trade_cal", {"exchange": "SSE", "start_date": start, "end_date": end, "is_open": "1"}, "cal_date")
         days = sorted(str(row[0]) for row in calendar)
+        calendar_path = self.out / "trade_cal.tsv.gz"
+        previous_days = {r["cal_date"] for r in read_table(calendar_path)} if calendar_path.exists() else set()
+        _write_table(calendar_path, "cal_date,is_open", [[day, 1] for day in sorted(previous_days | set(days))])
         self.log(f"{time.strftime('%H:%M:%S')} 交易日 {len(days)} 个（{days[0]} 至 {days[-1]}），季频财报任务 {len(q_jobs)} 个")
         self._pull_paged(self.out / "namechange.tsv.gz", "namechange", {}, "ts_code,name,start_date,end_date")
         for status in ("L", "D", "P"):
@@ -304,6 +342,7 @@ class Puller:
             )
         for code in INDEX_CODES:
             self._pull_index(code, start, end)
+        self._with_retry("sw_industry_pit", lambda: pull_sw_industry_pit(self.call, self.out))
         jobs = [(dataset, day) for dataset in DAILY_DATASETS for day in days if day >= dataset.start]
         with ThreadPoolExecutor(max_workers=self.workers) as pool:
             list(pool.map(lambda job: self._pull_day(*job), jobs))
@@ -314,6 +353,8 @@ class Puller:
             for dataset, period in q_jobs
             if not (self.out / dataset.name / f"{period}.tsv.gz").exists()
         )
+        if not (self.out / "sw_industry_pit.tsv.gz").exists():
+            missing.append("sw_industry_pit.tsv.gz")
         total_jobs = len(jobs) + len(q_jobs)
         self.log(f"{time.strftime('%H:%M:%S')} 结束：共 {total_jobs} 个文件，缺 {len(missing)} 个 {missing[:5]}")
         return missing

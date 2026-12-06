@@ -7,15 +7,19 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import math
+import os
 import re
+import tempfile
 import time
 from collections import defaultdict
 from datetime import date, datetime
+from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-from sqlalchemy import insert, select
+from sqlalchemy import func, insert, select
 from sqlalchemy.orm import Session
 
 from backend.app.core.database import SessionLocal
@@ -44,6 +48,14 @@ _SYMBOL_RE = re.compile(r"^\d{6}\.(?:SH|SZ|BJ)$")
 _PAGE_LIMIT = 4000
 _MAX_PAGES = 4
 _API_SLEEP_SECONDS = 0.25
+_SYNC_STATE_PATH = Path(__file__).resolve().parents[2] / "data" / "financial_pit_sync_state.json"
+# TuShare factor_list 字段契约：https://tushare.pro/document/2?doc_id=486
+# 这四个字段是原始比率，固定转换到 fina_indicator 的百分数；不按值大小猜单位。
+# gpm_q/yoy_ocf/sa/delta_roe 是截面排名，只保留原名，不能冒充百分数或增速差。
+_FACTOR_PERCENT_FIELDS = {
+    "roe_ttm": "roe", "debt_asset_ratio": "debt_to_assets",
+    "yoy_net_profit": "netprofit_yoy", "yoy_revenue": "tr_yoy",
+}
 
 
 def _compact_date(value: Any) -> str:
@@ -270,6 +282,103 @@ def sync_financial_pit_for_date(trade_date: str) -> dict[str, Any]:
     }
 
 
+def ensure_financial_pit_ready(as_of_date: str) -> dict[str, Any]:
+    """空表立即补六季；财报季或应披露季度缺失时每七天刷新，成功后落本地检查点。
+
+    调用方沿用自动选股入库锁。检查点单独记录成功同步，不能用 created_at
+    （更新已有季度不会改变它）冒充同步时间；失败/零写入不会推进检查点。
+    """
+    compact = _compact_date(as_of_date)
+    ref = datetime.strptime(compact, "%Y%m%d").date()
+    with SessionLocal() as db:
+        latest_period = db.scalar(select(func.max(StockFinancialPit.end_date)))
+    state: dict[str, Any] = {}
+    try:
+        state = json.loads(_SYNC_STATE_PATH.read_text(encoding="utf-8"))
+        last_sync = datetime.strptime(state["as_of_date"], "%Y%m%d").date()
+    except (OSError, ValueError, KeyError, TypeError):
+        last_sync = None
+    age = (ref - last_sync).days if last_sync else None
+    # 截至各披露截止日应有的最近季度；只控制同步频率，不作为选股阈值。
+    expected_period = f"{ref.year - 1}0930"
+    expected_deadline = f"{ref.year - 1}1031"
+    for deadline, period in (("0430", "0331"), ("0831", "0630"), ("1031", "0930")):
+        if compact[4:] >= deadline:
+            expected_period = f"{ref.year}{period}"
+            expected_deadline = f"{ref.year}{deadline}"
+    stale = age is None or age < 0 or age >= 7
+    reporting_season = ref.month in (1, 2, 3, 4, 7, 8, 10)
+    reason = (
+        "empty_table" if not latest_period else
+        "missing_checkpoint" if last_sync is None or age < 0 else
+        "overdue_report_period" if stale and (latest_period < expected_period
+            or last_sync.strftime("%Y%m%d") < expected_deadline) else
+        "reporting_season_refresh" if reporting_season and stale else "fresh"
+    )
+    summary = {"as_of_date": compact, "latest_period": latest_period,
+               "expected_period": expected_period, "expected_deadline": expected_deadline, "reason": reason}
+    if reason == "fresh":
+        return {**summary, "ready": True, "synced": False, "last_sync_date": state["as_of_date"]}
+    result = sync_financial_pit(periods=recent_report_periods(ref, count=6))
+    result = {**summary, **result, "synced": True}
+    result["ready"] = bool(result.get("ready") and result.get("upserted", 0) > 0)
+    if not result["ready"]:
+        if not result.get("errors"):
+            result["errors"] = ["季频 PIT 财报补齐未写入有效记录"]
+        logger.warning("季频 PIT 财报补齐未就绪 as_of_date=%s errors=%s", compact, result.get("errors"))
+        return result
+    temporary: Path | None = None
+    try:
+        _SYNC_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=_SYNC_STATE_PATH.parent,
+                                         prefix="financial_pit_", suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump({"as_of_date": compact, "periods": result["periods"]}, stream)
+        os.replace(temporary, _SYNC_STATE_PATH)
+    except OSError as exc:
+        result["checkpoint_error"] = str(exc)[:180]
+        logger.warning("PIT 同步检查点写入失败，下次将重试：%s", exc)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return result
+
+
+def load_pit_factor_metrics(
+    db: Session, *, as_of_date: str, symbols: Iterable[str] | None = None,
+    factor_names: Sequence[str] = LAYERED_PIT_FACTOR_NAMES,
+) -> dict[str, dict[str, Any]]:
+    """每股每字段取不晚于目标日的最新截面；返回原因子及确定单位的财报别名。"""
+    allowed = sorted(set(symbols)) if symbols is not None else None
+    if allowed == []:
+        return {}
+    latest = select(
+        TushareFactorValue.symbol, TushareFactorValue.factor_name,
+        func.max(TushareFactorValue.trade_date).label("trade_date"),
+    ).where(TushareFactorValue.trade_date <= as_of_date,
+            TushareFactorValue.factor_name.in_(factor_names))
+    if allowed is not None:
+        latest = latest.where(TushareFactorValue.symbol.in_(allowed))
+    latest = latest.group_by(TushareFactorValue.symbol, TushareFactorValue.factor_name).subquery()
+    rows = db.execute(select(
+        TushareFactorValue.symbol, TushareFactorValue.factor_name,
+        TushareFactorValue.factor_value, TushareFactorValue.trade_date,
+    ).join(latest, (TushareFactorValue.symbol == latest.c.symbol)
+           & (TushareFactorValue.factor_name == latest.c.factor_name)
+           & (TushareFactorValue.trade_date == latest.c.trade_date))).all()
+    result: dict[str, dict[str, Any]] = {}
+    for symbol, name, raw, day in rows:
+        value = _finite_float(raw)
+        if value is None:
+            continue
+        entry = result.setdefault(symbol, {"factor_dates": {}})
+        entry[name] = value
+        entry["factor_dates"][name] = day
+        if name in _FACTOR_PERCENT_FIELDS:
+            entry[_FACTOR_PERCENT_FIELDS[name]] = value * 100.0
+    return result
+
+
 def load_pit_financials(
     db: Session,
     *,
@@ -326,69 +435,17 @@ def load_pit_financials(
             "ocf_yoy": row.ocf_yoy,
         }
 
-    # 融合 tushare_factor_values 中 <= compact 的最近一日 PIT 财务与增速加速度因子
-    from sqlalchemy import func as sa_func
-
-    factor_day = db.scalar(
-        select(sa_func.max(TushareFactorValue.trade_date)).where(
-            TushareFactorValue.factor_name.in_(list(LAYERED_PIT_FACTOR_NAMES)),
-            TushareFactorValue.trade_date <= compact,
-        )
-    )
-    if factor_day:
-        f_stmt = select(
-            TushareFactorValue.symbol,
-            TushareFactorValue.factor_name,
-            TushareFactorValue.factor_value,
-        ).where(
-            TushareFactorValue.trade_date == str(factor_day),
-            TushareFactorValue.factor_name.in_(list(LAYERED_PIT_FACTOR_NAMES)),
-            TushareFactorValue.factor_value.is_not(None),
-        )
-        if allowed_set is not None and len(allowed_set) <= 500:
-            f_stmt = f_stmt.where(TushareFactorValue.symbol.in_(sorted(allowed_set)))
-        for sym_raw, fname, fval in db.execute(f_stmt).all():
-            sym = str(sym_raw).strip().upper()
-            if allowed_set is not None and sym not in allowed_set:
-                continue
-            val = _finite_float(fval)
-            if val is None:
-                continue
-            entry = latest_by_symbol.setdefault(
-                sym,
-                {
-                    "symbol": sym,
-                    "end_date": None,
-                    "ann_date": str(factor_day),
-                    "roe": None,
-                    "grossprofit_margin": None,
-                    "netprofit_margin": None,
-                    "debt_to_assets": None,
-                    "tr_yoy": None,
-                    "netprofit_yoy": None,
-                    "q_sales_yoy": None,
-                    "q_profit_yoy": None,
-                    "tr_yoy_accel": None,
-                    "profit_yoy_accel": None,
-                    "ocf_yoy": None,
-                },
-            )
-            if fname == "roe_ttm" and entry["roe"] is None:
-                # TuShare roe_ttm 若为小数（如 0.12）转百分比以统一展示口径
-                entry["roe"] = val * 100.0 if abs(val) <= 2.0 else val
-            elif fname == "gpm_q" and entry["grossprofit_margin"] is None:
-                entry["grossprofit_margin"] = val
-            elif fname == "debt_asset_ratio" and entry["debt_to_assets"] is None:
-                entry["debt_to_assets"] = val * 100.0 if 0 < val <= 1.5 else val
-            elif fname == "yoy_ocf" and entry["ocf_yoy"] is None:
-                entry["ocf_yoy"] = val
-            elif fname == "yoy_net_profit" and entry["netprofit_yoy"] is None:
-                entry["netprofit_yoy"] = val
-            elif fname == "yoy_revenue" and entry["tr_yoy"] is None:
-                entry["tr_yoy"] = val
-            elif fname == "sa" and entry["tr_yoy_accel"] is None:
-                entry["tr_yoy_accel"] = val
-            elif fname == "delta_roe" and entry["profit_yoy_accel"] is None:
-                entry["profit_yoy_accel"] = val
+    # 保留每字段的截面日期；全局最新日不能代表每股每字段都已到齐。
+    for symbol, metrics in load_pit_factor_metrics(db, as_of_date=compact, symbols=allowed_set).items():
+        entry = latest_by_symbol.setdefault(symbol, {
+            "symbol": symbol, "end_date": None, "ann_date": None,
+            **dict.fromkeys(("roe", "grossprofit_margin", "netprofit_margin", "debt_to_assets",
+                             "tr_yoy", "netprofit_yoy", "q_sales_yoy", "q_profit_yoy",
+                             "tr_yoy_accel", "profit_yoy_accel", "ocf_yoy")),
+        })
+        # 因子 trade_date 是可用截面日，不冒充原始财报披露日。
+        for field, value in metrics.items():
+            if entry.get(field) is None:
+                entry[field] = value
 
     return latest_by_symbol

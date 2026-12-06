@@ -10,7 +10,11 @@
 """
 from __future__ import annotations
 
+import csv
+import gzip
 import math
+import os
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -223,8 +227,47 @@ def load_signals(db: Session, trade_date: str) -> LiveSignals | None:
 
 def save_signals(db: Session, trade_date: str, signals: LiveSignals) -> None:
     cutoff = (datetime.strptime(trade_date, "%Y%m%d") - timedelta(days=_KEEP_DAYS)).strftime("%Y%m%d")
+    try:
+        _archive_expired_signals(db, cutoff)
+    except Exception as exc:  # noqa: BLE001 - 归档故障只告警，不能阻塞当日信号事务
+        logger.warning("模型信号归档失败 cutoff=%s error=%s", cutoff, str(exc)[:200])
     db.execute(delete(StockModelSignal).where(StockModelSignal.trade_date < cutoff))
     db.execute(
         insert(StockModelSignal),
         [{"trade_date": trade_date, "symbol": symbol, "model_rank": rank, "buy_k": signals.buy_k.get(symbol)} for symbol, rank in signals.ranks.items()],
     )
+
+
+def _archive_expired_signals(db: Session, cutoff: str) -> None:
+    """按交易日归档现存信号；完整写入临时文件后发布，避免半个 gzip 被当成已有档案。"""
+    directory = Path(os.environ.get("STOCK_SIGNAL_ARCHIVE_DIR") or
+                     Path(__file__).resolve().parents[2] / "data" / "signal_archive")
+    days = db.scalars(select(StockModelSignal.trade_date).where(
+        StockModelSignal.trade_date < cutoff,
+    ).distinct().order_by(StockModelSignal.trade_date)).all()
+    for day in days:
+        datetime.strptime(day, "%Y%m%d")  # 存储日期不能成为任意文件路径。
+        destination = directory / f"model_signals_{day}.tsv.gz"
+        if destination.exists():
+            continue
+        directory.mkdir(parents=True, exist_ok=True)
+        temporary: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=directory, suffix=".tmp", delete=False) as stream:
+                temporary = Path(stream.name)
+            with gzip.open(temporary, "wt", encoding="utf-8", newline="") as stream:
+                writer = csv.writer(stream, delimiter="\t")
+                writer.writerow(("id", "trade_date", "symbol", "model_rank", "buy_k"))
+                rows = db.execute(select(
+                    StockModelSignal.id, StockModelSignal.trade_date, StockModelSignal.symbol,
+                    StockModelSignal.model_rank, StockModelSignal.buy_k,
+                ).where(StockModelSignal.trade_date == day).order_by(StockModelSignal.symbol))
+                writer.writerows(rows)
+            try:
+                # 同目录硬链接原子发布且绝不覆盖；另一个写入者已发布时直接跳过。
+                os.link(temporary, destination)
+            except FileExistsError:
+                pass
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)

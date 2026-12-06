@@ -43,6 +43,8 @@ dependencies = [
 [project.optional-dependencies]
 ai = ["pydantic-ai>=2.0"]
 news = ["akshare>=1.18.0"]
+# Offline V3 training/testing only; NumPy production inference does not need it.
+research = ["lightgbm==4.6.0"]
 
 [project.scripts]
 hermes-api = "backend.app.main:main"

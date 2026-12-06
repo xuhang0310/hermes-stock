@@ -390,6 +390,69 @@ def compute_all(panel: Panel, out: Path | None = None, *, rows: np.ndarray | Non
     return results
 
 
+def compute_v3_features(panel: Panel, *, industries: np.ndarray | None = None) -> dict[str, np.ndarray]:
+    """V3 causal features. Today's basic fields suffice for today's inference.
+
+    Existing compute_all and its cache/signatures remain unchanged. V3 deliberately
+    bypasses that legacy cache. Rolling operations are vectorized over all stocks.
+    """
+    names = ["amount_20", "vp_corr_20", "turnover_f", "ret_20", "ma_gap_60", "dist_low_20", "dist_low_120"]
+    features = compute_all(panel, names=names)
+    shape = features["ret_20"].shape
+    vol = pd.DataFrame(np.asarray(panel.field("daily", "vol"), dtype=float)).where(lambda x: x > 0)
+    ratio = vol.rolling(5, min_periods=5).mean() / vol.rolling(20, min_periods=20).mean()
+    # Execution filter uses the original ratio, not a rounded logarithm.
+    features["vol_ratio_5_20"] = ratio.to_numpy(dtype=np.float64)
+    features["vol_decay_5_20"] = np.log(ratio).to_numpy(dtype=np.float32)
+    close = pd.DataFrame(panel.adj_close_filled)
+    opened = pd.DataFrame(panel.adjusted("open"))
+    traded = panel.traded & (panel.field("daily", "amount") > 0) & (panel.field("daily", "vol") > 0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        on_id = (np.log(opened / close.shift(1)) - np.log(close / opened)).where(traded)
+    on_id = on_id.rolling(20, min_periods=10).sum()
+    on_id.iloc[:19] = np.nan
+    features["on_id_div_20"] = on_id.to_numpy(dtype=np.float32)
+    adv = pd.DataFrame(panel.field("daily", "amount")).rolling(20, min_periods=10).mean().to_numpy()
+    members = panel.universe & traded & (adv >= 20_000)
+    y = np.asarray(features["ret_20"], dtype=float)
+    mv = np.asarray(panel.field("daily_basic", "circ_mv"), dtype=float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        x = np.log(np.where(mv > 0, mv, np.nan))
+    valid = members & np.isfinite(y) & np.isfinite(x)
+    groups = np.zeros(shape, dtype=np.int16) if industries is None else np.asarray(industries)
+    if groups.shape != shape or np.any(groups < 0):
+        raise ValueError("industry matrix must align with panel")
+    ng = int(groups.max(initial=0)) + 1
+    # One bincount over date x industry; no Python stock/date regression loops.
+    index = (np.arange(shape[0])[:, None]*ng + groups).ravel()
+    count = np.bincount(index, weights=valid.ravel(), minlength=shape[0]*ng)
+    def demean(values):
+        sums = np.bincount(index, weights=np.where(valid, values, 0).ravel(), minlength=len(count))
+        mean = np.divide(sums, count, out=np.zeros_like(sums), where=count > 0)
+        return np.where(valid, values - mean[index].reshape(shape), 0)
+    xc, yc = demean(x), demean(y)
+    denominator = np.sum(xc*xc, axis=1)
+    beta = np.divide(np.sum(xc*yc, axis=1), denominator, out=np.zeros(shape[0]), where=denominator > 1e-12)
+    features["size_resid_ret20"] = np.where(valid, yc-beta[:, None]*xc, np.nan).astype(np.float32)
+    returns = close.pct_change(fill_method=None).where(traded).to_numpy()
+    usable = members & np.isfinite(returns)
+    total = np.sum(np.where(usable, returns, 0), axis=1)[:, None]
+    count = usable.sum(axis=1)[:, None] - usable
+    market = np.divide(total - np.where(usable, returns, 0), count,
+                       out=np.full(shape, np.nan), where=count > 0)
+    paired = np.isfinite(returns) & np.isfinite(market)
+    r, m = pd.DataFrame(np.where(paired, returns, np.nan)), pd.DataFrame(np.where(paired, market, np.nan))
+    roll = lambda z: z.rolling(60, min_periods=40).mean()
+    mean_r, mean_m = roll(r), roll(m)
+    variance_r, variance_m = roll(r*r)-mean_r*mean_r, roll(m*m)-mean_m*mean_m
+    covariance = roll(r*m)-mean_r*mean_m
+    explained = (covariance*covariance / variance_m.where(variance_m > 1e-15)).fillna(0)
+    residual = np.sqrt((variance_r-explained).clip(lower=0))
+    residual.iloc[:59] = np.nan
+    features["idio_rv_60"] = residual.to_numpy(dtype=np.float32)
+    return features
+
+
 def run_ic(out: Path, *, start: str = DEV_START, end: str = DEV_END, allow_validation_data: bool = False) -> dict:
     check_range(None, end, allow_validation_data=allow_validation_data)  # type: ignore[arg-type]
     panel = Panel.open(out, end=end)

@@ -222,6 +222,114 @@ def st_matrix(out: Path, dates: list[str], codes: list[str]) -> np.ndarray:
     return array
 
 
+def industry_pit_matrix(out: Path, dates: list[str], codes: list[str]) -> tuple[np.ndarray, list[str], str]:
+    """V3 date intervals; end is exclusive, unknown is a single capped bucket."""
+    path = out / "sw_industry_pit.tsv.gz"
+    shape = (len(dates), len(codes))
+    matrix = np.zeros(shape, dtype=np.int16)
+    if not dates:
+        return matrix, ["未知行业"], "sw_industry_pit" if path.exists() else "static_fallback"
+    col = {code: j for j, code in enumerate(codes)}
+    if path.exists():
+        header, rows = _read_day(path)
+        records = [dict(zip(header, row)) for row in rows]
+        records = [r for r in records if r.get("ts_code") in col and
+                   re.fullmatch(r"\d{8}", r.get("in_date", "")) and r["in_date"] <= dates[-1]]
+        names = ["未知行业", *sorted({r.get("l1_name", "").strip() for r in records} - {"", "未知行业"})]
+        encode = {name: j for j, name in enumerate(names)}
+        # Old intervals first; newest wins. For ties the lexically smallest code wins last.
+        records.sort(key=lambda r: (r.get("l1_code", ""), r.get("l1_name", "")), reverse=True)
+        records.sort(key=lambda r: r["in_date"])
+        axis = np.array(dates)
+        for r in records:
+            start = np.searchsorted(axis, r["in_date"])
+            stop = np.searchsorted(axis, r["out_date"]) if r.get("out_date") else len(dates)
+            matrix[start:stop, col[r["ts_code"]]] = encode.get(r.get("l1_name", "").strip(), 0)
+        return matrix, names, "sw_industry_pit"
+    static = {}
+    for path in sorted(out.glob("stock_basic_*.tsv.gz")):
+        header, rows = _read_day(path)
+        for row in rows:
+            r = dict(zip(header, row))
+            if r.get("ts_code") in col:
+                static[r["ts_code"]] = r.get("industry", "").strip() or "未知行业"
+    names = ["未知行业", *sorted(set(static.values()) - {"未知行业"})]
+    encode = {name: j for j, name in enumerate(names)}
+    matrix[:] = [encode.get(static.get(code), 0) for code in codes]
+    return matrix, names, "static_fallback"
+
+
+def read_pit_records(out: Path, dataset: str, end: str) -> list[dict]:
+    """Filter mixed-period files at disclosure, before any PIT calculation or hash."""
+    unique = {}
+    for path in sorted((out / dataset).glob("*.tsv.gz")):
+        if dataset != "forecast_vip" and path.name[:8].isdigit() and path.name[:8] > end:
+            continue
+        header, rows = _read_day(path)
+        for row in rows:
+            record = dict(zip(header, row))
+            ann = max(record.get("ann_date", ""), record.get("f_ann_date", ""))
+            if re.fullmatch(r"\d{8}", ann) and ann <= end:
+                record["ann_date"] = ann
+                unique[json.dumps(record, sort_keys=True, ensure_ascii=False)] = record
+    return [unique[key] for key in sorted(unique)]
+
+
+def v3_financial_arrays(dates: list[str], codes: list[str], financial: list[dict], forecasts: list[dict]) -> dict[str, np.ndarray]:
+    """Strict adjacent single-quarter growth and same-period forecast revisions.
+
+    Iterate sparse disclosure events, filling date slices (never stock-day loops).
+    Late older-quarter revisions recompute the latest adjacent pair from then on.
+    """
+    names = ("pit_q_profit_accel", "pit_forecast_revision")
+    result = {name: np.full((len(dates), len(codes)), np.nan, dtype=np.float32) for name in names}
+    if not dates:
+        return result
+    axis = np.array(dates)
+    quarters = ("0331", "0630", "0930", "1231")
+    def previous(period):
+        if len(period) != 8 or period[4:] not in quarters:
+            return ""
+        q = quarters.index(period[4:])
+        return f"{int(period[:4])-(q == 0):04d}{quarters[(q-1) % 4]}"
+    for records, name in ((financial, names[0]), (forecasts, names[1])):
+        by_code = defaultdict(list)
+        for record in records:
+            ann = max(str(record.get("ann_date", "")), str(record.get("f_ann_date", "")))
+            if re.fullmatch(r"\d{8}", ann) and ann <= dates[-1] and record.get("end_date"):
+                by_code[record.get("ts_code")].append({**record, "ann_date": ann})
+        for j, code in enumerate(codes):
+            # A source can contain conflicting same-announcement versions. Choose
+            # one deterministically BEFORE comparing with the previous date;
+            # never treat two same-day rows as successive public announcements.
+            versions = {}
+            for r in sorted(by_code[code], key=lambda r: json.dumps(r, sort_keys=True)):
+                versions[(r["ann_date"], r["end_date"])] = r
+            events = sorted(versions.values(), key=lambda r: (r["ann_date"], r["end_date"]))
+            disclosed = {}
+            revisions = {}
+            for k, record in enumerate(events):
+                period, ann = record["end_date"], record["ann_date"]
+                if name == names[1]:
+                    prior = disclosed.get(period, {})
+                    new = (_number(record.get("net_profit_min")) + _number(record.get("net_profit_max"))) / 2
+                    old = (_number(prior.get("net_profit_min")) + _number(prior.get("net_profit_max"))) / 2
+                    last = _number(record.get("last_parent_net"))
+                    denom = max(abs(old), abs(last)) if np.isfinite(old) and np.isfinite(last) else np.nan
+                    revisions[period] = ((new-old)/denom if denom > 0 and prior.get("ann_date", ann) < ann else np.nan)
+                disclosed[period] = record
+                latest_period = max(disclosed)
+                if name == names[0]:
+                    value = (_number(disclosed[latest_period].get("q_profit_yoy")) -
+                             _number(disclosed.get(previous(latest_period), {}).get("q_profit_yoy")))
+                else:
+                    value = revisions[latest_period]
+                begin = np.searchsorted(axis, ann)
+                stop = np.searchsorted(axis, events[k+1]["ann_date"]) if k+1 < len(events) else len(dates)
+                result[name][begin:stop, j] = value
+    return result
+
+
 class Panel:
     """日期 × 股票的只读矩阵。测试可以直接传数组，不用文件。"""
 

@@ -148,7 +148,7 @@ def sync_automatic_selection_data() -> dict[str, Any]:
 
 
 def _sync_layered_aux_channels(target_trade_date: str) -> dict[str, Any]:
-    """每日 17:40 入库任务顺带增量补齐宽基指数、全市场重大公告及当季 PIT 财报（软容错，不阻塞主行情）。"""
+    """每日 17:30 入库任务补齐指数、公告、日频 PIT 因子及近六季财报（软容错，不阻塞主行情）。"""
     out: dict[str, Any] = {}
     try:
         from backend.app.market.index_sync import sync_benchmark_indices
@@ -168,6 +168,13 @@ def _sync_layered_aux_channels(target_trade_date: str) -> dict[str, Any]:
         out["financial_pit"] = sync_financial_pit_for_date(target_trade_date)
     except Exception as exc:  # noqa: BLE001
         out["financial_pit_error"] = str(exc)[:180]
+    try:
+        from backend.app.market.financial_pit_sync import ensure_financial_pit_ready
+
+        out["financial_pit_quarters"] = ensure_financial_pit_ready(target_trade_date)
+    except Exception as exc:  # noqa: BLE001
+        out["financial_pit_quarters"] = {"ready": False, "errors": [str(exc)[:180]]}
+        logger.warning("季频 PIT 财报补齐失败：%s", str(exc)[:180])
     return out
 
 
@@ -216,9 +223,11 @@ def run_automatic_selection_cycle(
                 factor_values[MODEL_RANK_FEATURE] = _load_model_ranks(target_trade_date)
             quality_excluded_symbols: set[str] = set()
             if _any_uses(strategies, uses_model_quality):
+                summary["financial_sources"] = {}
                 factor_values[MODEL_QUALITY_FEATURE], quality_excluded_symbols = _load_model_quality_scores(
                     target_trade_date, [str(item["symbol"]) for item in catalog],
                     factor_values.get(MODEL_RANK_FEATURE, {}),
+                    diagnostics=summary["financial_sources"],
                 )
             layered_version: str | None = None
             if _any_uses(strategies, uses_layered_score):
@@ -420,12 +429,19 @@ def _load_model_ranks(target_trade_date: str) -> dict[str, float]:
 
 def _load_model_quality_scores(
     trade_date: str, symbols: Iterable[str], model_ranks: dict[str, float],
+    *, diagnostics: dict[str, Any] | None = None,
 ) -> tuple[dict[str, float], set[str]]:
     """只读本地 PIT 证据；两个辅助数据源分别降级，未验证挑战者不影响旧策略。"""
-    from backend.app.core.models import StockEventSignal, StockFinancialPit
+    from backend.app.core.models import StockEventSignal, StockFinancialPit, TushareFactorValue
     from backend.app.market.event_signal_sync import VETO_POLARITY
+    from backend.app.market.financial_pit_sync import load_pit_factor_metrics
 
     symbols = sorted(set(symbols))
+    financial_diagnostics: dict[str, Any] = {
+        "available": False, "status": "unavailable", "as_of_date": trade_date,
+        "quarter_rows": 0, "factor_rows": 0, "quarter_symbols": 0,
+        "fallback_symbols": 0, "covered_symbols": 0, "missing_symbols": len(symbols),
+    }
     scores = {symbol: float(model_ranks[symbol]) for symbol in symbols
               if _finite_float(model_ranks.get(symbol)) is not None}
     model_path = Path(__file__).with_name("rank_model_v2.json")
@@ -451,19 +467,59 @@ def _load_model_quality_scores(
         logger.warning("模型优选公告排雷数据暂不可用")
     try:
         financial_excluded: set[str] = set()
+        latest: dict[str, Any] = {}
         with SessionLocal() as db:
+            financial_diagnostics["quarter_rows"] = int(db.scalar(select(func.count()).select_from(
+                StockFinancialPit).where(StockFinancialPit.ann_date <= trade_date)) or 0)
             for batch in _chunks(symbols, 500):
-                latest: dict[str, Any] = {}
                 for record in db.scalars(select(StockFinancialPit).where(
                     StockFinancialPit.symbol.in_(batch), StockFinancialPit.ann_date <= trade_date,
-                ).order_by(StockFinancialPit.end_date.desc(), StockFinancialPit.ann_date.desc())).all():
+                ).order_by(StockFinancialPit.end_date.desc(), StockFinancialPit.ann_date.desc(),
+                           StockFinancialPit.id.desc())).all():
                     latest.setdefault(record.symbol, record)
-                financial_excluded.update(symbol for symbol, rec in latest.items()
-                                if rec.debt_to_assets is not None and rec.debt_to_assets > 85.0
-                                and rec.roe is not None and rec.roe < 0)
+        financial_diagnostics["quarter_symbols"] = len(latest)
+        fallback: dict[str, dict[str, Any]] = {}
+        # 兜底查询独立事务，源表故障不能使已取得的季频财报失效。
+        try:
+            with SessionLocal() as db:
+                financial_diagnostics["factor_rows"] = int(db.scalar(select(func.count()).select_from(
+                    TushareFactorValue).where(TushareFactorValue.trade_date <= trade_date,
+                        TushareFactorValue.factor_name.in_(("debt_asset_ratio", "roe_ttm")),
+                        TushareFactorValue.factor_value.is_not(None))) or 0)
+                for batch in _chunks([sym for sym in symbols if sym not in latest], 500):
+                    fallback.update(load_pit_factor_metrics(
+                        db, as_of_date=trade_date, symbols=batch,
+                        factor_names=("debt_asset_ratio", "roe_ttm"),
+                    ))
+        except Exception as exc:
+            fallback = {}
+            financial_diagnostics["factor_error"] = str(exc)[:180]
+            logger.warning("模型优选 PIT 因子兜底不可用：%s", str(exc)[:180])
+        for symbol in symbols:
+            if symbol in latest:
+                debt, roe = latest[symbol].debt_to_assets, latest[symbol].roe
+            else:
+                debt, roe = fallback.get(symbol, {}).get("debt_to_assets"), fallback.get(symbol, {}).get("roe")
+            debt, roe = _finite_float(debt), _finite_float(roe)
+            if debt is None or roe is None:
+                continue
+            financial_diagnostics["covered_symbols"] += 1
+            financial_diagnostics["fallback_symbols"] += symbol not in latest
+            if debt > 85.0 and roe < 0:
+                financial_excluded.add(symbol)
         excluded.update(financial_excluded)
-    except Exception:
-        logger.warning("模型优选 PIT 财报排雷数据暂不可用")
+        covered = financial_diagnostics["covered_symbols"]
+        financial_diagnostics["available"] = bool(covered)
+        financial_diagnostics["missing_symbols"] = len(symbols) - covered
+        financial_diagnostics["status"] = "complete" if covered == len(symbols) and covered else "partial" if covered else "unavailable"
+        if not covered:
+            logger.warning("模型优选财报源不可用 trade_date=%s quarter_rows=%s factor_rows=%s",
+                           trade_date, financial_diagnostics["quarter_rows"], financial_diagnostics["factor_rows"])
+    except Exception as exc:
+        financial_diagnostics.update(available=False, status="unavailable", error=str(exc)[:180])
+        logger.warning("模型优选 PIT 财报源不可用：%s", str(exc)[:180])
+    if diagnostics is not None:
+        diagnostics.update(financial_diagnostics)
     return {symbol: value for symbol, value in scores.items() if symbol not in excluded}, excluded
 
 

@@ -134,7 +134,8 @@ class LayeredSelectionArchitectureTests(unittest.TestCase):
             db.commit()
             fused = load_pit_financials(db, as_of_date="20260421")
             self.assertAlmostEqual(fused["600003.SH"]["roe"], 21.0)
-            self.assertAlmostEqual(fused["600003.SH"]["tr_yoy_accel"], 0.65)
+            self.assertAlmostEqual(fused["600003.SH"]["sa"], 0.65)
+            self.assertIsNone(fused["600003.SH"]["tr_yoy_accel"])
 
     def test_public_event_signals_screen_non_held_stocks_with_pit_gate(self) -> None:
         anns = [

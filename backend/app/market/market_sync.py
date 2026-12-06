@@ -813,6 +813,8 @@ def sync_market(days: int = 20, *, target_ceiling: str | None = None) -> dict:
 
     ``target_ceiling``（YYYYMMDD）限制同步窗口的最新交易日；自动选股传入
     selection_target_ceiling()，避免在当天数据发布前去拉“今天”。默认到今天为止。
+    日历另取当年年底与今天后 45 天的较晚者，保存交易所实际公布的未来开/闭市行；
+    不推算未公布日期，也不将未来开市日加入行情同步窗口。
 
     流程：交易日历 → instruments 目录（FK 父表先行）→ 逐缺失日拉 daily →
     逐缺失日拉 adj_factor → 最新一日 daily_basic → 全市场最新价。按日提交，错误记入 errors；
@@ -835,11 +837,13 @@ def sync_market(days: int = 20, *, target_ceiling: str | None = None) -> dict:
         "errors": [],
     }
 
-    today = date.today().strftime("%Y%m%d")
+    today_date = date.today()
+    today = today_date.strftime("%Y%m%d")
+    calendar_end = max(f"{today_date.year}1231", (today_date + timedelta(days=45)).strftime("%Y%m%d"))
     cal_lookback = max(_CAL_LOOKBACK_DAYS, int(days) * 2)
     cal = get_trade_cal(
-        start_date=(date.today() - timedelta(days=cal_lookback)).strftime("%Y%m%d"),
-        end_date=today,
+        start_date=(today_date - timedelta(days=cal_lookback)).strftime("%Y%m%d"),
+        end_date=calendar_end,
         exchange="SSE",
     )
     if "error" in cal:
@@ -852,17 +856,16 @@ def sync_market(days: int = 20, *, target_ceiling: str | None = None) -> dict:
         is_open = str(row.get("is_open")).lower()
         if not day or is_open not in {"0", "1", "false", "true"}:
             raise RuntimeError("SSE 交易日历含无效日期或开市标记")
-        if day > today:
-            continue
+        # 保存交易所已公布的未来自然日（包括休市日），不推算尚未公布的日期。
         normalized = {**row, "cal_date": day, "is_open": int(is_open in {"1", "true"})}
         if day in calendar_by_date and calendar_by_date[day]["is_open"] != normalized["is_open"]:
             raise RuntimeError(f"SSE 交易日历开市标记冲突：{day}")
         calendar_by_date[day] = normalized
     if today not in calendar_by_date:
         raise RuntimeError(f"SSE 交易日历未覆盖今日 {today}，无法确定同步目标交易日")
-    ceiling = min(target_ceiling or today, today)
+    price_ceiling = min(target_ceiling or today, today)
     open_dates = sorted(
-        (day for day, row in calendar_by_date.items() if row["is_open"] and day <= ceiling),
+        (day for day, row in calendar_by_date.items() if row["is_open"] and day <= price_ceiling),
         reverse=True,
     )
     targets = open_dates[: int(days)]

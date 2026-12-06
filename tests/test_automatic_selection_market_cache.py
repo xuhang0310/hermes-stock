@@ -488,7 +488,7 @@ class AutomaticSelectionMarketCacheTests(unittest.TestCase):
         self.assertEqual([event[1]["list_status"] for event in events[:3]], ["L", "P", "D"])
         self.assertEqual(events[3][0], "_upsert_trading_calendar")
         self.assertEqual(writers["_upsert_instruments"].call_args.args[0][-1]["list_status"], "D")
-        self.market.get_trade_cal.assert_called_once_with(start_date="20260508", end_date=self.today, exchange="SSE")
+        self.market.get_trade_cal.assert_called_once_with(start_date="20260508", end_date="20261231", exchange="SSE")
 
     def test_sync_window_ends_at_the_selection_ceiling(self):
         events, _ = self.sync()
