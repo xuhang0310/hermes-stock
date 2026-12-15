@@ -183,6 +183,81 @@ class ApplyValidationTests(unittest.TestCase):
 
 
 class PositionSyncDatabaseTests(unittest.TestCase):
+    def test_supplement_or_correct_a_receipt_never_settles_twice(self):
+        from backend.app.core.models import PositionAccount
+        account = self.db.get(PositionAccount, self.account_id)
+        original = self._positions()["600036.SH"]["position_quantity"]
+        data = dict(account_id=self.account_id, symbol="600036.SH", action="buy", quantity=100,
+                    price=35, fees=3, executed_at=datetime.now(ZoneInfo("Asia/Shanghai")))
+        record = self.repo.record_position_receipt(**data)
+        self.assertEqual(self.repo.record_position_receipt(**data)["id"], record["id"])
+        self.repo.record_position_receipt(**{**data, "quantity": 50}, trade_id=record["id"])
+        with self.assertRaises(ValueError):
+            self.other_repo.record_position_receipt(**data, trade_id=record["id"])
+        self.assertEqual(account.available_cash, 10000)
+        self.assertEqual(self._positions()["600036.SH"]["position_quantity"], original)
+        trades = self.repo.position_trades()
+        self.assertEqual([(t["quantity"], t["fees"]) for t in trades], [(50, 3)])
+
+    def test_unknown_cash_does_not_become_confirmed_cash_from_a_sale(self):
+        from backend.app.core.models import PositionAccount
+        self.repo.update_account_funds(self.account_id, None)
+        self.repo.merge_position_holding({"account_id": self.account_id, "symbol": "600036.SH",
+                                         "position_quantity": 50, "execution_price": 36}, action="sell")
+        account = self.db.get(PositionAccount, self.account_id)
+        self.assertEqual(account.available_cash, 1800)
+        self.assertTrue(account.cash_unverified)
+        self.repo.update_account_funds(self.account_id, 2800)
+        self.assertFalse(account.cash_unverified)
+
+    def test_day_pnl_uses_opening_quantity_and_actual_trades_including_closed(self):
+        from backend.app.core.models import DailyBar, PositionAccount
+        self.db.add(DailyBar(symbol="600000.SH", trade_date=self.today.replace("-", ""),
+                             source="tushare", pre_close=9.87, close=10.01))
+        self.db.commit()
+        for case, opening, qty, fees, pnl, cash, cost in [
+            ("new", 0, 1000, 0, 10, 10000, 10),
+            ("add", 1000, 1000, 0, 150, 10000, 9.9),
+            ("partial", 1000, -400, 0, 136, 24000, 9.8),
+            ("close", 1000, -1000, 0, 130, 30000, None),
+            ("fee", 0, 1000, 5, 5, 9995, 10.005),
+            ("transfer", 1000, 0, 0, 140, 23000, 9.8),
+        ]:
+            with self.subTest(case=case):
+                account = self.repo.create_position_account({"broker_code": case, "broker_name": case})["id"]
+                base = {"symbol": "600000.SH", "account_id": account, "latest_price": 10.01, "as_of_date": self.today}
+                if opening:
+                    self.repo.save_position_holding({**base, "position_quantity": opening, "cost_price": 9.8})
+                self.repo.update_account_funds(account, 20000)
+                if qty:
+                    self.repo.merge_position_holding(
+                        {**base, "position_quantity": abs(qty), "execution_price": 10, "fees": fees},
+                        action="buy" if qty > 0 else "sell",
+                    )
+                else:
+                    self.repo.update_account_funds(account, 23000)
+                row = self.db.get(PositionAccount, account)
+                self.repo._recompute_account_funds(row)
+                self.assertEqual(row.day_pnl, pnl)
+                self.assertEqual(row.available_cash, cash)
+                if cost is not None:
+                    current = self.repo.positions(account_id=account)[0]
+                    self.assertEqual(current["day_pnl"], pnl)
+                    self.assertAlmostEqual(current["cost_price"], cost)
+                    if case == "partial":
+                        self.assertAlmostEqual(current["day_pnl_base"], 9870)
+                    if case == "fee":
+                        self.assertAlmostEqual(current["day_pnl_base"], 10005)
+
+    def test_unknown_fees_are_estimated_and_account_totals_isolated(self):
+        self.repo.merge_position_holding({"symbol": "600000.SH", "account_id": self.account_id,
+                                         "position_quantity": 100, "latest_price": 10.01,
+                                         "execution_price": 10}, action="buy")
+        row = self._positions()["600000.SH"]
+        self.assertTrue(row.get("day_pnl_estimated"))
+        self.assertEqual(row["day_pnl"], 1)
+        self.assertEqual(self.other_repo.positions(), [])
+
     def setUp(self) -> None:
         self.engine = create_engine("sqlite+pysqlite:///:memory:")
         Base.metadata.create_all(self.engine)

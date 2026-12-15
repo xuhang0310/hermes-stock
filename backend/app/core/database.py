@@ -117,6 +117,12 @@ def _ensure_schema_upgrades(engine: Engine) -> None:
     if engine.dialect.name != "mysql":
         return
     with engine.begin() as connection:
+        for column, ddl in (("fees", "FLOAT NULL"), ("executed_at", "DATETIME NULL"),
+                            ("price_estimated", "BOOLEAN NULL")):
+            if not _column_exists(connection, "position_trades", column):
+                connection.execute(text(f"ALTER TABLE position_trades ADD COLUMN {column} {ddl}"))
+        if not _column_exists(connection, "position_accounts", "cash_unverified"):
+            connection.execute(text("ALTER TABLE position_accounts ADD COLUMN cash_unverified BOOLEAN NULL"))
         has_chat_mode = connection.execute(
             text(
                 "SELECT COUNT(*) FROM information_schema.columns "

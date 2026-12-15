@@ -357,6 +357,7 @@ class TushareFullCatalogAndSdkTests(unittest.TestCase):
 
         stock_tools._ETF_LIMIT_CACHE.clear()
         with (
+            patch.object(stock_tools, "engine"),  # 行情路由测试不写实际行情缓存
             patch.object(stock_tools, "_tushare_request", side_effect=fake_req),
             patch.object(stock_tools, "_ensure_instrument", return_value=None),
         ):

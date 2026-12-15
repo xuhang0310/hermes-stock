@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timezone
+from math import isfinite
 from typing import Any
 
 from sqlalchemy import desc, select, update
@@ -18,6 +19,7 @@ from backend.app.core.models import (
     SystemLog,
 )
 from backend.app.data._helpers import _account_eq, dt, exchange_from_symbol, normalize_a_share_symbol, number_or_none
+from backend.app.data.position_day import BEIJING, execution_utc
 from backend.app.data.errors import PositionNotFoundError
 
 
@@ -255,6 +257,19 @@ class PositionWriteMixin:
                 commit=commit,
             )
 
+        fees = number_or_none(payload.get("fees"))
+        if fees is not None and (not isfinite(fees) or fees < 0):
+            raise ValueError("成交费用必须为非负数")
+        fee = fees or 0.0
+        executed_at = payload.get("executed_at")
+        if executed_at is not None:
+            if isinstance(executed_at, str):
+                executed_at = datetime.fromisoformat(executed_at)
+            if not executed_at.tzinfo:
+                executed_at = executed_at.replace(tzinfo=BEIJING)
+            executed_at = executed_at.astimezone(timezone.utc).replace(tzinfo=None)
+            if executed_at > datetime.utcnow():
+                raise ValueError("成交时间不能晚于当前时间")
         # ---- close → 强制关仓 ----
         if action == "close":
             # 解析账号（与买方/卖方共享逻辑）
@@ -295,7 +310,7 @@ class PositionWriteMixin:
                 trade_price = self._resolve_trade_price(
                     norm, execution_price, self._latest_open_snapshot(norm, acc_id)
                 )
-                self._settle_trade_cash(acc_id, close_qty * trade_price if trade_price else None)
+                self._settle_trade_cash(acc_id, close_qty * trade_price - fee if trade_price else None)
                 position.status = "closed"
                 position.quantity = 0
                 position.closed_at = datetime.now()
@@ -322,9 +337,14 @@ class PositionWriteMixin:
                     action="close",
                     quantity=close_qty,
                     price=trade_price,
+                    fees=fees, executed_at=executed_at, price_estimated=not execution_price,
                     source_type=source_type,
                 )
                 self.db.flush()
+                if acc_id is not None:
+                    account = self.db.get(PositionAccount, acc_id)
+                    if account is not None and self._owns(account):
+                        self._recompute_account_funds(account)
                 if commit:
                     self.db.commit()
                 return {"symbol": norm, "action": "close", "closed": True, "position_id": position.id}
@@ -364,9 +384,12 @@ class PositionWriteMixin:
             )
             previous = self._latest_open_snapshot(norm, acc_id)
             trade_price = self._resolve_trade_price(norm, execution_price or new_cost_price, previous)
+            estimated = not (execution_price or new_cost_price)
             # 买入没给价格时按成交估算价计成本，与扣款口径一致
             if not new_cost_price:
                 new_cost_price = trade_price
+            if new_cost_price and fee:
+                new_cost_price = round(new_cost_price + fee / new_qty_raw, 4)
             if position is not None and position.quantity is not None and position.quantity > 0:
                 old_qty = position.quantity
                 old_cost = position.cost_price or 0
@@ -388,9 +411,10 @@ class PositionWriteMixin:
             payload["status"] = "open"
             self._carry_forward_holding_fields(payload, previous)
             # 先扣款再落库：资金不足会抛 ValueError，此时还没有任何写入
-            self._settle_trade_cash(acc_id, -new_qty_raw * trade_price if trade_price else None)
+            self._settle_trade_cash(acc_id, -new_qty_raw * trade_price - fee if trade_price else None)
             self._record_trade(
                 account_id=acc_id,
+                fees=fees, executed_at=executed_at, price_estimated=estimated,
                 symbol=norm,
                 name=str(payload.get("name") or "").strip(),
                 action=action,
@@ -457,9 +481,10 @@ class PositionWriteMixin:
             trade_price = self._resolve_trade_price(norm, execution_price, previous)
             self._carry_forward_holding_fields(payload, previous, sold_quantity=new_qty_raw)
             # 卖出回款记入该账户可用资金，否则总资产会凭空少掉这部分
-            self._settle_trade_cash(acc_id, new_qty_raw * trade_price if trade_price else None)
+            self._settle_trade_cash(acc_id, new_qty_raw * trade_price - fee if trade_price else None)
             self._record_trade(
                 account_id=acc_id,
+                fees=fees, executed_at=executed_at, price_estimated=not execution_price,
                 position_id=position.id,
                 symbol=norm,
                 name=str(payload.get("name") or "").strip(),
@@ -526,7 +551,7 @@ class PositionWriteMixin:
             payload["available_quantity"] = max(0.0, float(previous.available_quantity) - sold_quantity)
 
     def _settle_trade_cash(self, account_id: int | None, cash_delta: float | None) -> None:
-        """成交后同步账户可用资金：卖出回款加回，买入扣减（不含佣金/印花税）。
+        """成交后同步账户可用资金，按已扣除已知费用的净变动结算。
 
         可用资金从未维护（None）时：卖出从 0 起记回款；买入无从扣起，保持未维护。
         已维护但不够这笔买入时拒绝，避免把可用资金记成负数。
@@ -546,6 +571,9 @@ class PositionWriteMixin:
                     f"{account.broker_name} 可用资金只有 ¥{cash:,.2f}。"
                     "如果券商账户里实际资金更多，请先点“维护资金”更新可用现金再买入。"
                 )
+        if cash is None:
+            # 仍然记下已知回款下限，但不能据此证明资金可用。
+            account.cash_unverified = True
         account.available_cash = round((cash or 0) + cash_delta, 2)
 
     def _record_trade(
@@ -558,6 +586,9 @@ class PositionWriteMixin:
         quantity: float | None,
         price: float | None,
         source_type: str,
+        fees: float | None = None,
+        executed_at: datetime | None = None,
+        price_estimated: bool = False,
         position_id: int | None = None,
         created_by: str | None = None,
     ) -> PositionTrade:
@@ -574,6 +605,9 @@ class PositionWriteMixin:
                 quantity=qty,
                 price=pr,
                 amount=round(qty * pr, 4) if pr is not None else None,
+                fees=fees,
+                executed_at=executed_at or datetime.utcnow(),
+                price_estimated=price_estimated,
                 source_type=source_type,
                 created_by=created_by,
         )
@@ -618,6 +652,9 @@ class PositionWriteMixin:
                     "quantity": trade.quantity,
                     "price": trade.price,
                     "amount": trade.amount,
+                    "fees": trade.fees,
+                    "executed_at": dt(execution_utc(trade, mysql=self.db.get_bind().dialect.name == "mysql")
+                                      .replace(tzinfo=timezone.utc)) if trade.created_at else None,
                     "account_id": trade.account_id,
                     "broker_name": account.broker_name if account else None,
                     "source_type": trade.source_type,
@@ -627,6 +664,64 @@ class PositionWriteMixin:
                 }
             )
         return result
+
+    def record_position_receipt(
+        self, *, account_id: int, symbol: str, action: str, quantity: float, price: float,
+        executed_at: datetime, fees: float | None = None, trade_id: int | None = None,
+    ) -> dict[str, Any]:
+        """仅补齐已反映在账户里的回报，不能再扣减现金或增加持仓。按账户串行防重复。"""
+        account = self.db.scalar(select(PositionAccount).where(
+            PositionAccount.id == account_id, self._owner_clause(PositionAccount),
+            PositionAccount.status == "active",
+        ).with_for_update())
+        if not account or action not in {"buy", "sell", "add", "reduce", "close"}:
+            raise ValueError("请核对账户和成交方向")
+        if not all(isfinite(n) and n > 0 for n in (quantity, price)) or (
+            fees is not None and (not isfinite(fees) or fees < 0)
+        ):
+            raise ValueError("请核对成交数量、价格和费用")
+        symbol = normalize_a_share_symbol(symbol)
+        if not executed_at.tzinfo:
+            executed_at = executed_at.replace(tzinfo=BEIJING)
+        at = executed_at.astimezone(timezone.utc).replace(tzinfo=None, microsecond=0)
+        if at > datetime.utcnow():
+            raise ValueError("成交时间不能晚于当前时间")
+        position = self.db.scalar(select(Position).where(
+            Position.account_id == account_id, Position.symbol == symbol, self._owner_clause(Position),
+        ).order_by(Position.id.desc()).limit(1))
+        if position is None:
+            raise ValueError("该账户没有对应持仓记录，请先核对持仓")
+        trade = None
+        if trade_id is not None:
+            trade = self.db.scalar(select(PositionTrade).where(
+                PositionTrade.id == trade_id, PositionTrade.account_id == account_id,
+                PositionTrade.symbol == symbol, self._owner_clause(PositionTrade),
+                PositionTrade.source_type.notin_(self.NON_TRADE_SOURCE_TYPES),
+            ).with_for_update())
+            if trade is None:
+                raise ValueError("找不到对应账户的成交回报")
+        duplicate = self.db.scalar(select(PositionTrade).where(
+            self._owner_clause(PositionTrade), PositionTrade.account_id == account_id,
+            PositionTrade.symbol == symbol, PositionTrade.action == action,
+            PositionTrade.executed_at == at, PositionTrade.price == price, PositionTrade.quantity == quantity,
+            PositionTrade.source_type.notin_(self.NON_TRADE_SOURCE_TYPES),
+        ).limit(1))
+        if duplicate is not None and duplicate.id != trade_id:
+            if trade_id is not None or duplicate.fees != fees:
+                raise ValueError("已有相同成交，请直接更正原记录")
+            return {"id": duplicate.id, "already_recorded": True}
+        if trade is None:
+            trade = self._record_trade(account_id=account_id, position_id=position.id, symbol=symbol,
+                                       name=None, action=action, price=price, quantity=quantity,
+                                       fees=fees, executed_at=at, source_type="manual_receipt")
+        else:
+            trade.action, trade.quantity, trade.price = action, quantity, price
+            trade.fees, trade.executed_at, trade.price_estimated = fees, at, False
+            trade.amount = round(quantity * price, 4)
+        self.db.flush()
+        self._recompute_account_funds(account)
+        self.db.commit()
+        return {"id": trade.id, "already_recorded": False}
 
     def delete_position_trade(self, trade_id: int) -> dict[str, Any]:
         """删单条流水（不回滚持仓，仅删流水行）。"""

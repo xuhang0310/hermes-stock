@@ -35,6 +35,7 @@ from backend.app.core.models import (
     WatchlistItem,
 )
 from backend.app.data.position_write_mixin import PositionWriteMixin
+from backend.app.data.position_day import execution_utc
 from backend.app.data.share_service import ShareSpec, create_share_link, share_url
 from backend.app.plans import rules
 
@@ -99,7 +100,7 @@ SAVE_TRADE_PLAN_SCHEMA = {
 PLAN_SAVE_INSTRUCTION = (
     "这份报告是操作计划：写完正文后调用一次 save_trade_plan，把每个账户要做的操作按字段存下来"
     "（拿着不动的也存，action 用 hold），价格和股数要和正文一模一样；工具说哪条不合格，"
-    "就按原因把正文和计划一起改好再存。没有任何操作就传空列表。系统靠它盯价和对账，正文不用提保存这件事。"
+    "就按原因把正文和计划一起改好再存。维持原仓用 hold，不能把空清单当作保存成功。系统靠它盯价和对账。"
 )
 
 _BEIJING = ZoneInfo("Asia/Shanghai")
@@ -549,6 +550,8 @@ def repair_request(db: Session, job_run_id: str, text: str) -> str | None:
     plan = db.scalar(select(TradePlan).where(TradePlan.job_run_id == job_run_id).limit(1))
     if plan is None:
         return "这份报告的计划还没有存进系统。"
+    if not plan_items(db, plan.plan_id):
+        return "空计划无法生效。正文明确继续持有的条目也要按账户保存为 hold，不得编造条目。"
     unmatched = _unmatched_items(plan_items(db, plan.plan_id), text)
     if not unmatched:
         return None
@@ -601,6 +604,8 @@ def activate_for_report(
         return ActivationResult(note="这份清单没有存成结构化计划，这次不会有到价提醒。")
     now = utc_now()
     items = plan_items(db, plan.plan_id)
+    if not items:
+        return ActivationResult(note="清单为空，原计划未被替换，本次没有新增到价提醒。")
     unmatched = _unmatched_items(items, text)
     unmatched_ids = {item.id for item, _ in unmatched}
     for item in items:
@@ -694,6 +699,26 @@ def _derive_status(item: TradePlanItem, plan: TradePlan, now: datetime) -> str:
     return "expired" if now >= closes_at else "pending"
 
 
+def funding_blocker(db: Session, item: TradePlanItem, items: list[TradePlanItem]) -> str | None:
+    """资金说明是文字，不能猜测是哪笔卖出或跨账户挪用。无法细分时按同账户全部卖出核实。"""
+    if item.action not in rules.BUY_ACTIONS or item.status in {"executed", "superseded", "expired"}:
+        return None
+    account = db.get(PositionAccount, item.account_id) if item.account_id is not None else None
+    if not account or account.owner_user_id != item.owner_user_id or account.status != "active":
+        return "账户状态待核"
+    group = [i for i in items if i.account_id == item.account_id and i.plan_id == item.plan_id]
+    sells = [i for i in group if i.action in rules.SELL_ACTIONS]
+    buys = [i for i in group if i.action in rules.BUY_ACTIONS]
+    needed = sum(max(0, (i.quantity or 0) - (i.executed_qty or 0)) * (i.trigger_price or 0) for i in buys)
+    issues = []
+    if item.funding_note:
+        if not sells or any(not i.text_matched or not i.quantity or (i.executed_qty or 0) < i.quantity for i in sells):
+            issues.append("前置卖出未确认全部成交")
+    if account.cash_unverified or account.available_cash is None or account.available_cash + 0.005 < needed:
+        issues.append("同账户可用资金待核或不足")
+    return "，".join(issues) or None
+
+
 def reconcile_owner(db: Session, owner_user_id: int, *, since: str, now: datetime | None = None) -> None:
     """按成交流水重算这位用户 since 之后所有计划的成交数量和状态。可以反复算；不提交事务。
 
@@ -728,23 +753,25 @@ def reconcile_owner(db: Session, owner_user_id: int, *, since: str, now: datetim
             select(PositionTrade)
             .where(
                 PositionTrade.owner_user_id == owner_user_id,
-                PositionTrade.created_at >= earliest,
+                (PositionTrade.executed_at >= earliest) |
+                (PositionTrade.executed_at.is_(None) & (PositionTrade.created_at >= earliest)),
                 PositionTrade.source_type.notin_(PositionWriteMixin.NON_TRADE_SOURCE_TYPES),
             )
-            .order_by(PositionTrade.created_at, PositionTrade.id)
         ).all()
-        for trade in trades:
+        mysql = db.get_bind().dialect.name == "mysql"
+        timed = [(execution_utc(trade, mysql=mysql), trade) for trade in trades]
+        for at, trade in sorted(timed, key=lambda pair: (pair[0] or datetime.min, pair[1].id)):
             family = rules.trade_family(trade.action)
             group = candidates.get((trade.account_id, trade.symbol, family)) if family else None
-            if not group or not trade.quantity or trade.created_at is None:
+            if not group or not trade.quantity or at is None:
                 continue
             eligible = []
             for item in group:
                 plan = plans[item.plan_id]
                 start, end = _trade_window(plan, item)
-                if not start <= trade.created_at < end:
+                if not start <= at < end:
                     continue
-                if plan.superseded_at and trade.created_at >= plan.superseded_at and item.triggered_at is None:
+                if plan.superseded_at and at >= plan.superseded_at and item.triggered_at is None:
                     continue
                 eligible.append(item)
             eligible.sort(
@@ -827,7 +854,7 @@ def reconciliation_text(db: Session, owner_user_id: int, plan_date: str) -> str:
         if not shown:
             continue
         labels = account_labels(db, {i.account_id for i in shown})
-        lines.append(f"{rules.SOURCE_LABELS.get(plan.source, plan.source)}：")
+        lines.append(f"{rules.SOURCE_LABELS.get(plan.source, plan.source)}：{plan.plan_id}")
         for item in shown:
             lines.append(f"- {labels[item.account_id]}｜{item.name or item.symbol} {item.symbol}：{_outcome_text(item)}")
     if not lines:
@@ -849,7 +876,8 @@ def _outcome_text(item: TradePlanItem) -> str:
     if executed > 0:
         parts.append(f"已登记成交 {rules.format_quantity(executed)} 股")
     elif triggered is not None:
-        parts.append("没有登记成交")
+        parts.append("没有登记成交，回报待核")
     else:
         parts.append({"expired": "没碰到计划价", "pending": "还没碰到计划价", "superseded": "已被新计划替代"}.get(item.status, item.status))
+        parts.append("回报待核")
     return "，".join(parts)

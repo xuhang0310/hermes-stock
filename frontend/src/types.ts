@@ -60,6 +60,7 @@ export type PositionItem = {
   floating_pnl?: number | null
   floating_pnl_pct?: number | null
   day_pnl?: number | null
+  day_pnl_estimated?: boolean
   stop_price: number | null
   take_profit_price: number | null
   thesis: string | null
@@ -95,6 +96,7 @@ export type PositionAccount = {
   holding_market_value: number | null
   total_pnl: number | null
   day_pnl: number | null
+  day_pnl_estimated?: boolean
   holding_count: number
   fund_updated_at: string | null
   remark: string | null
@@ -108,6 +110,7 @@ export type PositionSummary = {
   holding_market_value: number | null
   total_pnl: number | null
   day_pnl: number | null
+  day_pnl_estimated?: boolean
   holding_count: number
 }
 
@@ -118,6 +121,8 @@ export type PositionPriceSyncResult = {
 }
 
 export type PositionTrade = {
+  fees?: number | null
+  executed_at?: string | null
   id: number
   symbol: string
   name: string | null

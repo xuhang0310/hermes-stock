@@ -444,11 +444,11 @@ class SaveValidationTests(_PlanCase):
     def test_tool_refuses_jobs_that_do_not_make_plans(self) -> None:
         self.assertFalse(service.execute_save_tool({"items": []}, {"source_ref": "x", "user_id": OWNER})["saved"])
 
-    def test_empty_plan_is_allowed(self) -> None:
+    def test_empty_draft_warns_instead_of_claiming_a_new_plan(self) -> None:
         self.assertTrue(self._save([])["saved"])
         result = self._activate("今天没有操作。")
         self.assertIsNone(result.plan_url)
-        self.assertEqual(result.note, "")
+        self.assertIn("没有新增到价提醒", result.note)
 
 
 class ActivationTests(_PlanCase):
@@ -666,6 +666,47 @@ class WatcherTests(_PlanCase):
 
 
 class ReconcileTests(_PlanCase):
+    def test_a_late_receipt_reconciles_by_execution_time_not_entry_time(self):
+        self._plan_ready()
+        tid = self._trade("sell", 1000, at=datetime(2026, 11, 5, 2))
+        with self.Session() as db:
+            db.get(PositionTrade, tid).executed_at = datetime(2026, 11, 3, 2, 5)
+            db.commit()
+        self._reconcile()
+        self.assertEqual(self._items()[0].executed_qty, 1000)
+
+    def test_changed_price_may_alert_again_after_a_version_switch(self):
+        self._plan_ready()
+        self._tick({SELL_SYMBOL: _quote(22.20)}, datetime(2026, 11, 3, 10))
+        self._save([self._sell(trigger_price=22.25)], job_run_id="later", source="midday", now=datetime(2026, 11, 3, 12, 10))
+        self._activate("同力天启 22.25元 卖2400股", job_run_id="later")
+        self.assertEqual(len(self._tick({SELL_SYMBOL: _quote(22.30)}, datetime(2026, 11, 3, 13))[1]), 1)
+
+    def test_dependent_buy_needs_a_full_sale_and_enough_cash(self) -> None:
+        buy = {"account_id": ACCOUNT, "symbol": BUY_SYMBOL, "action": "buy",
+               "trigger_type": "limit", "trigger_price": 19.85, "quantity": 6000,
+               "funding_note": "同账户卖完 2400 股，确认现金后再买"}
+        self._plan_ready([self._sell(), buy], text="同力天启 22.18元 卖2400股，兴业银行 601166.SH 19.85元 买6000股")
+        for minute, (qty, cash) in enumerate(((0, 150000), (1000, 150000), (1400, None), (0, 90000), (0, 150000))):
+            if qty:
+                self._trade("sell", qty, at=datetime(2026, 11, 3, 2, minute))
+            with self.Session() as db:
+                db.get(PositionAccount, ACCOUNT).available_cash = cash
+                db.commit()
+            _, posts = self._tick({BUY_SYMBOL: _quote(19.84)}, datetime(2026, 11, 3, 10, minute))
+            self.assertEqual(len(posts), int(minute == 4), (qty, cash))
+            item = self._items()[1]
+            self.assertIsNotNone(item.triggered_at)
+            self.assertEqual(item.notified_at is not None, minute == 4)
+
+    def test_unchanged_midday_version_does_not_repeat_a_sent_price_alert(self) -> None:
+        self._plan_ready()
+        self.assertEqual(len(self._tick({SELL_SYMBOL: _quote(22.20)}, datetime(2026, 11, 3, 10))[1]), 1)
+        self._save([self._sell()], job_run_id="later", source="midday", now=datetime(2026, 11, 3, 12, 10))
+        self._activate("同力天启 22.18元 卖2400股", job_run_id="later")
+        self.assertEqual(len(self._tick({SELL_SYMBOL: _quote(22.20)}, datetime(2026, 11, 3, 13))[1]), 0)
+        self.assertIsNotNone(self._items()[-1].notified_at)
+
     def _trade(self, action: str, quantity: float, price: float = 22.2, *, at: datetime, source: str = "manual", symbol: str = SELL_SYMBOL, account: int = ACCOUNT) -> int:
         with self.Session() as db:
             trade = PositionTrade(
@@ -940,6 +981,83 @@ class PlanPageTests(_PlanCase):
 
 
 class SchedulerIntegrationTests(_PlanCase):
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        super().setUp()
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.workspace = Path(temp.name)
+        root = patch("backend.app.skills.agent_workspace._WORKSPACE_ROOT", self.workspace)
+        root.start()
+        self.addCleanup(root.stop)
+        audit = patch("backend.app.skills.agent_workspace._audit")
+        audit.start()
+        self.addCleanup(audit.stop)
+
+    def test_report_archive_and_database_handoff_do_not_depend_on_model_writes(self):
+        answer = "同力天启 22.18元 卖2400股"
+        self._report(job_key="agent-1-test", name="早盘挂单清单", answer=answer,
+                     agent_side_effect=lambda *_: self._save([self._sell()]))
+        plan = self._plan()
+        root = self.workspace / "users" / str(OWNER) / "notes/reviews" / MORNING_DATE
+        archived = (root / "premarket.md").read_text(encoding="utf-8") if root.exists() else ""
+        self.assertIn(plan.plan_id, archived)
+        self.assertIn(answer, archived)
+        (root / "premarket.md").unlink()
+        _, calls, _ = self._report(job_key="agent-1-noon", name="午盘挂单调整", answer="午报",
+                                   now=datetime(2026, 11, 3, 12, 10))
+        self.assertIn(plan.plan_id, calls[0][1])
+        self.assertIn("22.18", calls[0][1])
+        self.assertIn("待核", calls[0][1])
+
+    def test_missing_plan_exposes_impact_separately_from_report_and_push(self):
+        result, _, _ = self._report(job_key="weekend-review", name="下周操作计划", answer="待确认" * 600)
+        self.assertIsNone(result[3])
+        self.assertIn("提醒", getattr(result, "warning", "") or "")
+
+    def test_archive_failure_keeps_plan_and_is_visible_in_history(self):
+        with patch("backend.app.plans.reports.ws_write_file", return_value={"error": "磁盘只读"}):
+            result, _, _ = self._report(job_key="agent-1-test", name="早盘挂单清单",
+                                        answer="同力天启 22.18元 卖2400股",
+                                        agent_side_effect=lambda *_: self._save([self._sell()]))
+        self.assertEqual("active", self._plan().status)
+        self.assertIn("归档失败", result.warning)
+        self.assertIsNone(result.push_error)
+
+    def test_historical_missing_plan_warning_is_not_lost_to_truncation(self):
+        from backend.app.core.models import JobRun
+        from backend.app.scheduler.rhythm_api import _run_out
+        text = "报告" * 800 + "\n\n---\n\n这份清单没有存成结构化计划，这次不会有到价提醒。"
+        run = JobRun(status="success", output_preview=text[:1000], output_content=text)
+        row = _run_out(run)
+        self.assertIn("提醒", row.get("error") or "")
+        self.assertEqual(run.status, "success")
+        from types import SimpleNamespace
+        from backend.app.scheduler.rhythm_api import schedule_runs_paged
+        run.run_id, run.job_key, run.fire_key = "legacy", "weekend-review", "legacy"
+        run.owner_user_id, run.started_at = OWNER, self.clock
+        with self.Session() as db:
+            db.add(run)
+            db.commit()
+            def count(status):
+                return schedule_runs_paged(page=1, page_size=12, job_key=run.job_key, status=status,
+                                           context=SimpleNamespace(user=SimpleNamespace(id=OWNER)), db=db)["total"]
+            self.assertEqual(count("warning"), 1)
+            self.assertEqual(count("success"), 0)
+
+    def test_legacy_assumption_does_not_override_missing_execution_evidence(self):
+        from backend.app.plans.rules import report_prompt
+        self.assertIn("待核", report_prompt("上午的单子我没说成交，就当没成交"))
+        self.assertIn("待核", report_prompt("计划没执行就写没执行"))
+
+    def test_empty_draft_does_not_supersede_a_working_plan(self):
+        self._plan_ready()
+        self._save([], job_run_id="empty")
+        result = self._activate("方案未定", job_run_id="empty")
+        self.assertIsNone(result.plan_id)
+        self.assertEqual(self._plan().status, "active")
+
     def _report(self, *, job_key: str, name: str, answer: str, push_status: str = "sent", agent_side_effect=None, now: datetime = MORNING, owner: int = OWNER):
         from backend.app.scheduler import rhythm_scheduler
 
@@ -1329,6 +1447,20 @@ class WiringTests(unittest.TestCase):
     def test_only_plan_runs_see_the_tool(self) -> None:
         self.assertIn("save_trade_plan", self._tool_names(trade_plan_source="premarket"))
         self.assertNotIn("save_trade_plan", self._tool_names())
+
+    def test_injected_plan_notes_are_not_an_interactive_backtest(self):
+        from backend.app.skills.agent_workspace import SKILL
+        from backend.app.skills.registry import SkillRegistry
+        registry = SkillRegistry()
+        registry.register(SKILL)
+        scoped = patch("backend.app.agent_runtime.agentscope_engine.skill_registry", registry)
+        scoped.start()
+        self.addCleanup(scoped.stop)
+        question = "写早报。600000.SH 601166.SH 回测里 1 到 2 倍 ATR 的止损"
+        names = self._tool_names(trade_plan_source="premarket", question=question)
+        self.assertIn("ws_write_file", names)
+        self.assertNotIn("ws_write_file", self._tool_names(question=question))
+        self.assertNotIn("ws_write_file", self._tool_names(trade_plan_source="midday", delegation_read_only=True))
 
     def test_engine_routes_the_tool_to_the_service(self) -> None:
         from backend.app.agent_runtime import agentscope_engine as engine

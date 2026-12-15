@@ -2,6 +2,12 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+### 2026-12-15 计划交接、回报与当日盈亏
+
+- 调度器通过 `plans/reports.py` 交接生效版本并按用户归档。报告生成后仍可能出现 `warning`，空方案不能覆盖已生效计划。详见 `docs/quant-order-plan.md`。
+- 到价、资金条件、登记成交分别核对。缺回报先标待核。已经核对过持仓和现金时，只补录或更正回报，禁止重复结算。
+- 当日盈亏统一使用 `data/position_day.py` 的 `day_results`，包括当日清仓与成交费用。口径和估算条件见 `docs/position-ocr-import.md`。
+
 ## Project
 
 SixRabbits Stock (product/display name; the repo dir, Python package, and MySQL database keep the internal `hermes-stock` naming) is a local A-share (Chinese equities) multi-agent research and risk-control workspace: a FastAPI + SQLAlchemy/MySQL backend with a Vue 3 frontend. It is **research/monitoring/review only** — it never connects to a broker, places orders, or gives investment advice. Preserve that safety boundary when adding features (see the SQL sandbox and prompt rules below).

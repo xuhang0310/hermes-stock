@@ -223,6 +223,7 @@ class PositionSyncMixin:
         trade_watermark = self.db.scalar(select(func.max(PositionTrade.id))) or 0
         before_funds = {
             "available_cash": account.available_cash,
+            "cash_unverified": account.cash_unverified,
             "fund_updated_at": account.fund_updated_at.isoformat() if account.fund_updated_at else None,
         }
         batch = PositionImportBatch(
@@ -303,6 +304,7 @@ class PositionSyncMixin:
 
         if funds is not None:
             account.available_cash = round(float(funds["available_cash"]), 2)
+            account.cash_unverified = False
             account.fund_updated_at = datetime.now()
         learned_account_no = None
         if account_no_masked and not account.account_no_masked:
@@ -441,6 +443,7 @@ class PositionSyncMixin:
 
         before_funds = meta.get("before_funds") or {}
         account.available_cash = before_funds.get("available_cash")
+        account.cash_unverified = before_funds.get("cash_unverified", True)
         restored_at = before_funds.get("fund_updated_at")
         account.fund_updated_at = datetime.fromisoformat(restored_at) if restored_at else None
         self._recompute_account_funds(account)

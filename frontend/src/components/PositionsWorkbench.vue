@@ -53,12 +53,16 @@ const editingAccountId = ref<number | null>(null)
 const accountForm = reactive({ broker_code: 'manual', account_name: '', account_no_masked: '', is_default: false })
 const fundForm = reactive({ account_id: 0, account_label: '', available_cash: null as number | null, holding_market_value: 0 })
 const tradeForm = reactive({
+  receipt: false,
+  original: null as PositionTrade | null,
   symbol: '',
   name: '',
   action: 'buy' as 'buy' | 'sell',
   mode: 'row' as 'row' | 'add',
   quantity: null as number | null,
   price: null as number | null,
+  fees: null as number | null,
+  executed_at: '',
   account_id: null as number | null,
   latest_price: 0,
   current_quantity: 0
@@ -70,6 +74,7 @@ const correctionForm = reactive({
   cost_price: 0
 })
 const tradeTitle = computed(() => {
+  if (tradeForm.receipt) return tradeForm.original ? '更正成交回报' : '补录成交回报'
   const act = tradeForm.action === 'buy' ? '买入' : '卖出'
   const subj = tradeForm.name || tradeForm.symbol
   return subj ? `${act} · ${subj}` : act
@@ -77,7 +82,7 @@ const tradeTitle = computed(() => {
 const tradeEstimate = computed(() => {
   const qty = tradeForm.quantity || 0
   const p = tradeForm.price || tradeForm.latest_price || 0
-  return qty * p
+  return qty * p + (tradeForm.action === 'buy' ? 1 : -1) * (tradeForm.fees || 0)
 })
 
 const selectedAccount = computed(() => accounts.value.find((a) => a.id === selectedAccountId.value) || null)
@@ -283,6 +288,7 @@ const fundCards = computed(() => {
         holding_market_value: a.holding_market_value,
         total_pnl: a.total_pnl,
         day_pnl: a.day_pnl,
+        day_pnl_estimated: a.day_pnl_estimated,
         holding_count: a.holding_count
       }
     : s
@@ -292,7 +298,7 @@ const fundCards = computed(() => {
     { label: '可用资金', value: fmtMoney(src.available_cash), cls: '' },
     { label: '持仓市值', value: fmtMoney(src.holding_market_value), cls: '' },
     { label: '累计浮盈', value: fmtMoney(src.total_pnl), cls: pnlClass(src.total_pnl) },
-    { label: '当日盈亏', value: fmtMoney(src.day_pnl), cls: pnlClass(src.day_pnl) },
+    { label: src.day_pnl_estimated ? '当日盈亏（估算）' : '当日盈亏', value: fmtMoney(src.day_pnl), cls: pnlClass(src.day_pnl) },
     { label: '持仓数', value: fmtNum(src.holding_count), cls: '' }
   ]
 })
@@ -382,20 +388,23 @@ const TRADE_SOURCE_LABELS: Record<string, string> = {
   ai_ocr: 'Agent 录入'
 }
 function tradeSourceLabel(source: string | null) {
+  if (source === 'manual_receipt') return '补录回报'
   return source ? TRADE_SOURCE_LABELS[source] || source : '-'
 }
-const tradeColumns = ['时间', '标的', '名称', '方向', '数量', '价格', '金额', '来源', '操作']
+const tradeColumns = ['成交时间', '标的', '名称', '方向', '数量', '价格', '金额', '费用', '来源', '操作']
 const tradeRows = computed(() =>
   trades.value.map((t) => [
-    beijingFromDb(t.created_at),
+    beijingFromDb(t.executed_at || t.created_at),
     t.symbol,
     t.name || '-',
     tradeActionLabel(t.action),
     fmtNum(t.quantity),
     fmtNum(t.price, 2),
     fmtNum(t.amount, 2),
+    t.fees == null ? '待核' : fmtNum(t.fees, 2),
     tradeSourceLabel(t.source_type),
-    '<button class="wb-trade-btn delete" data-action="delete-trade">删除</button>'
+    (t.source_type === 'screenshot_import' ? '' : '<button class="wb-trade-btn" data-action="edit-receipt">更正</button>') +
+      '<button class="wb-trade-btn delete" data-action="delete-trade">删除</button>'
   ])
 )
 
@@ -689,6 +698,7 @@ function onTradeCellClick(rowIndex: number, cellIndex: number, target: HTMLEleme
   const actionCol = tradeColumns.length - 1
   if (cellIndex !== actionCol) return
   const action = target.getAttribute('data-action')
+  if (action === 'edit-receipt' && trades.value[rowIndex]) openReceipt(trades.value[rowIndex])
   if (action === 'delete-trade') {
     const trade = trades.value[rowIndex]
     if (trade) void confirmDeleteTrade(trade)
@@ -696,9 +706,13 @@ function onTradeCellClick(rowIndex: number, cellIndex: number, target: HTMLEleme
 }
 
 function openTradeModal(pos: PositionItem | null, action: 'buy' | 'sell', mode: 'row' | 'add' = 'row') {
+  tradeForm.receipt = false
+  tradeForm.original = null
   tradeForm.mode = mode
   tradeForm.action = action
   tradeForm.quantity = null
+  tradeForm.fees = null
+  tradeForm.executed_at = ''
   // 行内买卖：回显该持仓归属的账户；"全部持仓"页或未挂账户时回退当前选中的账户 tab
   tradeForm.account_id = pos?.account_id ?? selectedAccountId.value
   message.value = ''
@@ -719,6 +733,23 @@ function openTradeModal(pos: PositionItem | null, action: 'buy' | 'sell', mode: 
   tradeModalOpen.value = true
 }
 
+function openReceipt(original?: PositionTrade) {
+  openTradeModal(null, 'buy', 'add')
+  tradeForm.receipt = true
+  if (!original) return
+  tradeForm.original = original
+  tradeForm.account_id = original.account_id
+  tradeForm.symbol = original.symbol
+  tradeForm.action = ['buy', 'add'].includes(original.action) ? 'buy' : 'sell'
+  tradeForm.quantity = original.quantity
+  tradeForm.price = original.price
+  tradeForm.fees = original.fees ?? null
+  const at = new Date(original.executed_at || original.created_at)
+  if (Number.isFinite(at.getTime())) {
+    tradeForm.executed_at = new Date(at.getTime() + 8 * 3600000).toISOString().slice(0, 19)
+  }
+}
+
 async function submitTrade() {
   if (tradeForm.mode === 'add' && !tradeForm.symbol.trim()) {
     message.value = '请输入股票代码'
@@ -728,30 +759,49 @@ async function submitTrade() {
     message.value = '请输入数量'
     return
   }
-  if (tradeForm.action === 'sell' && tradeForm.quantity > tradeForm.current_quantity) {
+  if (!tradeForm.receipt && tradeForm.action === 'sell' && tradeForm.quantity > tradeForm.current_quantity) {
     message.value = `卖出数量不能超过当前持仓 ${fmtNum(tradeForm.current_quantity)} 股`
     return
   }
   // add 模式（总买入入口）价格必填；行内加仓价格可选（不填走最新价兜底）
   if (tradeForm.mode === 'add' && (!tradeForm.price || tradeForm.price <= 0)) {
-    message.value = '请输入买入价格'
+    message.value = '请输入成交价格'
     return
   }
   if (!tradeForm.account_id) {
     message.value = '请选择证券账户'
     return
   }
+  if (tradeForm.receipt && !tradeForm.executed_at) {
+    message.value = '补录或更正时请填写实际成交时间'
+    return
+  }
   tradeSaving.value = true
   message.value = ''
   try {
     const price = tradeForm.price || undefined
-    await api.addPosition({
+    if (tradeForm.receipt && price) {
+      const prior = tradeForm.original
+      const result = await api.recordPositionReceipt({
+        trade_id: prior?.id,
+        symbol: tradeForm.symbol.trim().toUpperCase(),
+        account_id: tradeForm.account_id,
+        action: prior && (['buy', 'add'].includes(prior.action) === (tradeForm.action === 'buy'))
+          ? prior.action : tradeForm.action,
+        quantity: tradeForm.quantity, price,
+        fees: typeof tradeForm.fees === 'number' ? tradeForm.fees : undefined,
+        executed_at: tradeForm.executed_at
+      })
+      message.value = result.already_recorded ? '已有相同回报，未重复登记' : '已保存回报，持仓和现金未变动'
+    } else await api.addPosition({
       symbol: tradeForm.symbol.trim().toUpperCase(),
       name: tradeForm.name || undefined,
       position_quantity: tradeForm.quantity,
       // 买入价同时是新增部分的成本；卖出价只是成交价（回款按它算），不能写进成本
       cost_price: tradeForm.action === 'buy' ? price : undefined,
       execution_price: price,
+      fees: typeof tradeForm.fees === 'number' ? tradeForm.fees : undefined,
+      executed_at: tradeForm.executed_at || undefined,
       action: tradeForm.action,
       account_id: tradeForm.account_id
     })
@@ -829,6 +879,7 @@ onMounted(async () => {
       <div class="wb-tabs">
         <button type="button" :class="{ active: activeTab === 'positions' }" @click="switchTab('positions')">持仓</button>
         <button type="button" :class="{ active: activeTab === 'trades' }" @click="switchTab('trades')">交易记录</button>
+        <button v-if="activeTab === 'trades'" type="button" @click="openReceipt()">补录成交回报</button>
         <label v-if="activeTab === 'trades'" class="trade-import-toggle">
           <input v-model="showImportTrades" type="checkbox" @change="loadTrades" />
           显示截图导入记录（不是真实成交）
@@ -988,17 +1039,23 @@ onMounted(async () => {
     <div v-if="tradeModalOpen" class="wb-modal-backdrop" @click.self="tradeModalOpen = false">
       <div class="wb-modal">
         <h3>{{ tradeTitle }}</h3>
+        <template v-if="tradeForm.receipt">
+          <p class="trade-hint">仅用于持仓和现金已核对的成交，保存后只更新回报和盈亏。持仓数量、成本和现金请单独核实。</p>
+          <label>实际方向
+            <select v-model="tradeForm.action"><option value="buy">买入</option><option value="sell">卖出</option></select>
+          </label>
+        </template>
         <label v-if="tradeForm.mode === 'add'">
           <span>股票代码 <em class="required">*</em></span>
-          <input v-model="tradeForm.symbol" placeholder="如 600519.SH 或 600519" />
+          <input v-model="tradeForm.symbol" :disabled="!!tradeForm.original" placeholder="如 600519.SH 或 600519" />
         </label>
-        <label v-if="tradeForm.mode === 'add'">
+        <label v-if="tradeForm.mode === 'add' && !tradeForm.receipt">
           <span>股票名称（选填）</span>
           <input v-model="tradeForm.name" placeholder="如 贵州茅台" />
         </label>
         <label>
           <span>证券账户 <em class="required">*</em></span>
-          <select v-model.number="tradeForm.account_id">
+          <select v-model.number="tradeForm.account_id" :disabled="!!tradeForm.original">
             <option :value="null" disabled>— 请选择 —</option>
             <option v-for="a in accounts" :key="a.id" :value="a.id">
               {{ a.broker_name }}{{ a.account_name ? ' · ' + a.account_name : '' }}
@@ -1010,17 +1067,25 @@ onMounted(async () => {
           <input v-model.number="tradeForm.quantity" type="number" min="0" step="1" placeholder="股数" />
         </label>
         <label>
-          <span>{{ tradeForm.mode === 'add' ? '买入价格 *' : '价格（选填，不填用最新价）' }}</span>
+          <span>{{ tradeForm.mode === 'add' ? '成交价格 *' : '价格（选填，不填用最新价）' }}</span>
           <input v-model.number="tradeForm.price" type="number" min="0" step="0.01" placeholder="元/股" />
         </label>
-        <div v-if="tradeForm.action === 'sell'" class="trade-hint">
+        <label>
+          <span>费用合计（元）</span>
+          <input v-model.number="tradeForm.fees" type="number" min="0" step="0.01" placeholder="留空为估算，无费用填 0" />
+        </label>
+        <label>
+          <span>成交时间（北京时间{{ tradeForm.receipt ? '，必填' : '，留空按当前时间' }}）</span>
+          <input v-model="tradeForm.executed_at" type="datetime-local" step="1" />
+        </label>
+        <div v-if="!tradeForm.receipt && tradeForm.action === 'sell'" class="trade-hint">
           当前持仓 {{ fmtNum(tradeForm.current_quantity) }} 股，
           填写的数量将从现有持仓中扣减，卖出回款计入该账户可用资金；全部卖出后自动关闭持仓。
         </div>
-        <div v-else-if="tradeAccountCash !== null" class="trade-hint">
+        <div v-else-if="!tradeForm.receipt && tradeAccountCash !== null" class="trade-hint">
           账户可用资金 {{ fmtMoney(tradeAccountCash) }}，买入金额将从中扣除<template v-if="tradeEstimate > tradeAccountCash">（不够这笔买入）</template>。
         </div>
-        <div class="trade-estimate">
+        <div v-if="!tradeForm.receipt" class="trade-estimate">
           <span>{{ tradeForm.action === 'buy' ? '预计花费' : '预计收回' }}</span>
           <strong :class="pnlClass(tradeEstimate)">{{ fmtMoney(tradeEstimate) }}</strong>
         </div>
@@ -1029,7 +1094,7 @@ onMounted(async () => {
           <span class="wb-spacer"></span>
           <button type="button" :disabled="tradeSaving" @click="tradeModalOpen = false">取消</button>
           <button type="button" class="primary" :disabled="tradeSaving" @click="submitTrade">
-            {{ tradeSaving ? '提交中' : '确认' + (tradeForm.action === 'buy' ? '买入' : '卖出') }}
+            {{ tradeSaving ? '提交中' : tradeForm.receipt ? '仅保存回报' : '确认' + (tradeForm.action === 'buy' ? '买入' : '卖出') }}
           </button>
         </div>
       </div>

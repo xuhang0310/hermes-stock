@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from backend.app.plans.rules import report_prompt
+
 import re
 import uuid
 from contextlib import nullcontext
@@ -407,7 +409,7 @@ class AgentScheduleService:
             "window_end": job.window_end,
             "trading_day_only": bool(job.trading_day_only),
             "target_agent_code": job.digital_human_code,
-            "instruction": job.prompt_template,
+            "instruction": report_prompt(job.prompt_template) if job.prompt_template else job.prompt_template,
             "push_to_feishu": bool(job.push_channel_key),
             "allow_code_execution": bool(job.allow_code_execution),
             "enabled": bool(job.enabled),

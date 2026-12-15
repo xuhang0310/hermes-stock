@@ -550,7 +550,9 @@ def _build_definition(request_payload: dict[str, Any]) -> tuple[str, list[dict],
     )
     if active_artifacts:
         system_prompt += f"\n\n{active_artifacts}"
-    system_prompt, tools = _apply_builtin_backtest_route(system_prompt, tools, question)
+    # 定时计划包含多个代码和量化回测说明，不能用拼接后的报告素材推断用户回测意图。
+    if not (request_payload.get("source_type") == "scheduler" and request_payload.get("trade_plan_source")):
+        system_prompt, tools = _apply_builtin_backtest_route(system_prompt, tools, question)
     return system_prompt, tools, write_names
 
 

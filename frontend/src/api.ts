@@ -432,6 +432,8 @@ export const api = {
     position_quantity: number
     cost_price?: number
     execution_price?: number
+    fees?: number
+    executed_at?: string
     action: 'buy' | 'sell' | 'add' | 'reduce' | 'close' | 'replace'
     account_id?: number | null
   }) =>
@@ -468,6 +470,12 @@ export const api = {
     const suffix = qs.toString()
     return request<PositionTrade[]>(`/api/positions/trades${suffix ? `?${suffix}` : ''}`)
   },
+  recordPositionReceipt: (payload: {
+    account_id: number; trade_id?: number; symbol: string; action: string; quantity: number
+    price: number; fees?: number; executed_at: string
+  }) => request<{ id: number; already_recorded: boolean }>('/api/positions/trades/receipt', {
+    method: 'POST', body: JSON.stringify(payload)
+  }),
   deletePositionTrade: (tradeId: number) =>
     request<{ deleted: boolean; id: number }>(`/api/positions/trades/${tradeId}`, { method: 'DELETE' }),
   createPositionAccount: (payload: Record<string, unknown>) =>

@@ -18,6 +18,7 @@ from backend.app.core.models import (
     Instrument,
     JobRun,
     PositionAccount,
+    PositionHoldingSnapshot,
     RiskCheck,
     ScheduledJob,
     SystemLog,
@@ -25,6 +26,7 @@ from backend.app.core.models import (
 )
 from backend.app.core.settings import settings
 from backend.app.data._helpers import dt, parse_json, system_log_out
+from backend.app.data.position_day import day_results
 
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
@@ -270,8 +272,7 @@ class SystemMixin:
             }
 
         day_pnl = float(summary.get("day_pnl") or 0)
-        holding_value = float(summary.get("holding_market_value") or 0)
-        day_base = holding_value - day_pnl
+        day_base = float(summary.get("day_pnl_base") or 0)
         day_pnl_pct = round(day_pnl / day_base * 100, 2) if day_base > 0 else None
         market_updated_at = max(
             (item.get("updated_at") for item in market["items"] if item.get("updated_at")),
@@ -357,6 +358,16 @@ class SystemMixin:
             ).all()
         )
 
+        # 工作台只读；取最新快照时保留清仓行，不改写已登记的总资产。
+        latest_ids = select(func.max(PositionHoldingSnapshot.id)).where(
+            self._owner_clause(PositionHoldingSnapshot),
+            PositionHoldingSnapshot.account_id.in_([a.id for a in accounts]),
+        ).group_by(PositionHoldingSnapshot.account_id, PositionHoldingSnapshot.symbol)
+        snapshots = list(self.db.scalars(select(PositionHoldingSnapshot).where(
+            PositionHoldingSnapshot.id.in_(latest_ids)
+        ))) if accounts else []
+        daily = day_results(self.db, snapshots)
+
         def account_sum(field: str) -> float | None:
             values = [getattr(account, field) for account in accounts]
             present = [float(value) for value in values if value is not None]
@@ -379,7 +390,7 @@ class SystemMixin:
 
         holding_market_value = account_sum("holding_market_value")
         total_pnl = account_sum("total_pnl")
-        day_pnl = account_sum("day_pnl")
+        day_pnl = round(sum(r.value or 0 for r in daily.values()), 2) if daily else account_sum("day_pnl")
         if holding_market_value is None:
             holding_market_value = position_sum("market_value")
         if total_pnl is None:
@@ -399,6 +410,10 @@ class SystemMixin:
             "holding_market_value": holding_market_value,
             "total_pnl": total_pnl,
             "day_pnl": day_pnl,
+            "day_pnl_base": sum(r.base or 0 for r in daily.values()),
+            "day_pnl_estimated": any(r.estimated for r in daily.values()) or any(
+                row.get("day_pnl_estimated") for row in positions
+            ),
             "holding_count": len(open_symbols),
             "fund_updated_at": max(
                 (_utc_iso(account.fund_updated_at) for account in accounts if account.fund_updated_at),
@@ -446,7 +461,7 @@ class SystemMixin:
 
             day_pnl = row.get("day_pnl")
             market_value = row.get("market_value")
-            day_base = float(market_value or 0) - float(day_pnl or 0)
+            day_base = float(row.get("day_pnl_base") or 0)
             # 仓位按当前市值 / 全部账户总资产实时算；快照里的 position_pct 是录入时的旧值，多数为空
             if market_value is not None and total_asset:
                 row["position_pct"] = round(float(market_value) / float(total_asset) * 100, 2)

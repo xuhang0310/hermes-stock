@@ -37,6 +37,7 @@ from backend.app.scheduler.rhythm_scheduler import (
 )
 from backend.app.core.response import fail, ok
 from backend.app.scheduler.user_jobs import default_jobs_status, open_default_jobs
+from backend.app.plans.rules import report_prompt
 from backend.app.core.settings import settings
 
 
@@ -359,7 +360,7 @@ def _job_out(job: ScheduledJob) -> dict:
         "trading_day_only": job.trading_day_only,
         "digital_human_code": job.digital_human_code,
         "agent_name": job.agent_name,
-        "prompt_template": job.prompt_template,
+        "prompt_template": report_prompt(job.prompt_template) if job.prompt_template else job.prompt_template,
         "push_channel_key": job.push_channel_key,
         "owner_user_id": job.owner_user_id,
         "is_shared": job.job_key == POSITION_PRICE_SYNC_JOB_KEY,
@@ -375,25 +376,41 @@ def _job_out(job: ScheduledJob) -> dict:
     }
 
 
+_PLAN_FAILURE_FOOTERS = ("\n\n---\n\n这份清单没有存成结构化计划", "\n\n---\n\n这份清单的计划没能生效")
+
+
+def _run_status_clause(status: str):
+    if status not in ("success", "warning"):
+        return JobRun.status == status
+    missing = or_(*(func.coalesce(JobRun.output_content, "").contains(s) for s in _PLAN_FAILURE_FOOTERS))
+    if status == "warning":
+        return or_(JobRun.status == "warning", (JobRun.status == "success") & missing)
+    return (JobRun.status == "success") & ~missing
+
+
 def _run_out(
     run: JobRun,
     *,
     output_content: str | None = None,
     job_name: str | None = None,
 ) -> dict:
+    # 老版本只保留正文末尾警告，读历史时展示影响，不覆盖数据库的原始审计记录。
+    warning = None
+    if run.status == "success" and any(s in (run.output_content or "") for s in _PLAN_FAILURE_FOOTERS):
+        warning = "报告已生成，计划未生效，本次没有新增到价提醒。"
     payload = {
         "run_id": run.run_id,
         "job_key": run.job_key,
         "job_name": job_name,
         "trigger_type": run.trigger_type,
-        "status": run.status,
+        "status": "warning" if warning else run.status,
         "started_at": _shanghai_iso(run.started_at),
         "finished_at": _shanghai_iso(run.finished_at),
         "duration_ms": run.duration_ms,
         "report_id": run.report_id,
         "notification_id": run.notification_id,
         "output_preview": run.output_preview,
-        "error": run.error,
+        "error": run.error or warning,
         "created_at": _utc_iso(run.created_at),
     }
     if output_content is not None:
@@ -693,7 +710,7 @@ def schedule_runs(
     if job_key:
         query = query.where(JobRun.job_key == job_key)
     if status:
-        query = query.where(JobRun.status == status)
+        query = query.where(_run_status_clause(status))
     rows = db.scalars(query.order_by(JobRun.created_at.desc(), JobRun.id.desc()).limit(limit)).all()
     return [_run_out(row) for row in rows]
 
@@ -711,7 +728,7 @@ def schedule_runs_paged(
     if job_key:
         filters.append(JobRun.job_key == job_key)
     if status:
-        filters.append(JobRun.status == status)
+        filters.append(_run_status_clause(status))
 
     query = select(JobRun)
     count_query = select(func.count()).select_from(JobRun)
@@ -759,8 +776,8 @@ def clear_schedule_runs(
         filters.append(JobRun.job_key == job_key)
         running_filters.append(JobRun.job_key == job_key)
     if status:
-        filters.append(JobRun.status == status)
-        running_filters.append(JobRun.status == status)
+        filters.append(_run_status_clause(status))
+        running_filters.append(_run_status_clause(status))
 
     skipped_running = int(
         db.scalar(select(func.count()).select_from(JobRun).where(*running_filters)) or 0

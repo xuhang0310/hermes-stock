@@ -7,6 +7,7 @@ from sqlalchemy import and_, case, desc, func, select
 
 from backend.app.core.models import Instrument, Position, PositionAccount, PositionHoldingSnapshot
 from backend.app.data._helpers import dt
+from backend.app.data.position_day import day_results
 
 
 class PositionQueryMixin:
@@ -56,6 +57,7 @@ class PositionQueryMixin:
         if account_id is not None:
             query = query.where(Position.account_id == account_id)
         rows = self.db.execute(query).all()
+        daily = day_results(self.db, [s for _, _, s, _ in rows if s is not None])
         result = []
         for item, name, snapshot, account in rows:
             quantity = snapshot.position_quantity if snapshot else item.quantity
@@ -78,7 +80,9 @@ class PositionQueryMixin:
                     "market_value": snapshot.market_value if snapshot else None,
                     "floating_pnl": snapshot.floating_pnl if snapshot else None,
                     "floating_pnl_pct": snapshot.floating_pnl_pct if snapshot else None,
-                    "day_pnl": snapshot.day_pnl if snapshot else None,
+                    "day_pnl": daily[snapshot.id].value if snapshot else None,
+                    "day_pnl_base": daily[snapshot.id].base if snapshot else None,
+                    "day_pnl_estimated": daily[snapshot.id].estimated if snapshot else True,
                     "stop_price": snapshot.stop_price if snapshot and snapshot.stop_price is not None else item.stop_price,
                     "take_profit_price": (
                         snapshot.take_profit_price if snapshot and snapshot.take_profit_price is not None else item.take_profit_price

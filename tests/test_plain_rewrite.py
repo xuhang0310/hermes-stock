@@ -190,7 +190,7 @@ class ScheduledReportRewriteTests(unittest.TestCase):
     def test_the_plain_version_is_stored_and_pushed(self) -> None:
         result, report, push, question, logs = self._run(PlainRewrite(EDITED, True))
 
-        self.assertEqual(result, ("rhythm-run-1", 7, EDITED, None))
+        self.assertEqual(result, ("rhythm-run-1", 7, EDITED, None, None))
         self.assertEqual(report.content, EDITED)
         self.assertEqual(push.call_args.args[3], EDITED)
         share = push.call_args.kwargs["share"]

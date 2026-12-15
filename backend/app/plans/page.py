@@ -15,6 +15,7 @@ from backend.app.events.service import flag_text, open_flags
 from backend.app.plans import rules
 from backend.app.plans.service import (
     account_labels,
+    funding_blocker,
     beijing_time,
     plan_items,
     plan_share_id,
@@ -123,7 +124,8 @@ def _detail(item: TradePlanItem, distance: float | None) -> str:
     return "。".join(parts)
 
 
-def _row(item: TradePlanItem, quote: StockLatestPrice | None, flag: MarketEvent | None = None) -> str:
+def _row(item: TradePlanItem, quote: StockLatestPrice | None, flag: MarketEvent | None = None,
+         blocker: str | None = None) -> str:
     price = float(quote.price) if quote is not None and quote.price is not None else None
     plan_text = rules.describe_plan(item.action, item.trigger_type, item.trigger_price, item.quantity)
     status_class, status_text = _status(item)
@@ -131,6 +133,10 @@ def _row(item: TradePlanItem, quote: StockLatestPrice | None, flag: MarketEvent 
     width = _bar_width(item, distance)
     bar = f'<div class="bar"><div style="width:{width}%"></div></div>' if width is not None else ""
     detail = _detail(item, distance)
+    if _is_watched(item) and not item.executed_qty:
+        detail += " · 成交回报待核"
+    if blocker:
+        detail += f" · 条件待核（{blocker}）"
     detail_html = f'<p class="dt">{html.escape(detail)}</p>' if detail else ""
     flag_html = f'<p class="msg">消息待复核｜{html.escape(flag_text(flag))}</p>' if flag is not None else ""
     return (
@@ -184,7 +190,8 @@ def render_plan_page(db: Session, row: ReportShare) -> str | None:
         groups.setdefault(item.account_id, []).append(item)
     body_groups = "".join(
         f"<h2>{html.escape(labels[account_id])}</h2>"
-        + "".join(_row(item, quotes.get(item.symbol), flags.get(item.symbol)) for item in group)
+        + "".join(_row(item, quotes.get(item.symbol), flags.get(item.symbol), funding_blocker(db, item, group))
+                  for item in group)
         for account_id, group in groups.items()
     )
     if not items:

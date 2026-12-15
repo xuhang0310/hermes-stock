@@ -5953,6 +5953,8 @@ body.rhythm-modal-open {
   color: #dc716b;
 }
 
+.rhythm-run-state.warning,
+.job-status.warning,
 .rhythm-run-state.running {
   color: #d5b46a;
 }

@@ -262,7 +262,7 @@ def summary(db: Session, owner_user_id: int, *, account_id: int | None = None, h
             "excess": row.excess_return or 0.0,
             "group": rules.ACTION_GROUPS.get(row.action, row.action),
             "source": row.plan_source or "",
-            "followed": "照做了" if row.followed else "没有照做",
+            "followed": "已有成交登记" if row.followed else ("持有，无需成交" if row.action == "hold" else "回报待核"),
             "model": rules.model_view(row.direction, row.model_rank),
             "size": "数字人改了股数" if row.size_changed else "按代码建议的股数",
             "account": str(row.account_id),

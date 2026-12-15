@@ -290,7 +290,8 @@ class DataClosureTests(unittest.TestCase):
 
     def test_selection_cycle_passes_financial_diagnostics_to_persisted_input_summary(self):
         repo = service.repository
-        for name in ("ensure_default_strategy", "ensure_model_rank_strategy", "ensure_layered_strategy", "ensure_model_quality_strategy"):
+        for name in ("ensure_default_strategy", "ensure_model_rank_strategy", "ensure_layered_strategy",
+                     "ensure_model_quality_strategy", "ensure_midlarge_quality_strategy"):
             self.stack.enter_context(patch.object(repo, name))
         strategy = {"config": scoring.MODEL_QUALITY_STRATEGY_CONFIG}
         self.stack.enter_context(patch.object(repo, "active_strategy_models", return_value=[strategy]))

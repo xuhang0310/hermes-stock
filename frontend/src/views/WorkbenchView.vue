@@ -310,7 +310,7 @@ function closeRunDetail() {
         <small>行情快照汇总</small>
       </article>
       <article>
-        <span>今日盈亏</span>
+        <span :title="dashboard.portfolio.day_pnl_estimated ? '行情、成交或费用待核' : ''">今日盈亏{{ dashboard.portfolio.day_pnl_estimated ? '（估算）' : '' }}</span>
         <strong :class="valueTone(dashboard.portfolio.day_pnl)">{{ formatSignedCurrency(dashboard.portfolio.day_pnl) }}</strong>
         <small :class="valueTone(dashboard.portfolio.day_pnl_pct)">{{ formatPercent(dashboard.portfolio.day_pnl_pct) }}</small>
       </article>
@@ -404,7 +404,7 @@ function closeRunDetail() {
                   <td>{{ formatNumber(position.latest_price) }}</td>
                   <td>
                     <strong :class="valueTone(position.day_pnl)">{{ formatSignedCurrency(position.day_pnl) }}</strong>
-                    <small :class="valueTone(position.day_pnl_pct)">{{ formatPercent(position.day_pnl_pct) }}</small>
+                    <small :class="valueTone(position.day_pnl_pct)">{{ position.day_pnl_estimated ? '估算 · ' : '' }}{{ formatPercent(position.day_pnl_pct) }}</small>
                   </td>
                   <td>{{ formatPercent(position.position_pct, false) }}</td>
                   <td :class="position.stop_distance_pct !== null && position.stop_distance_pct <= 2 ? 'negative' : ''">

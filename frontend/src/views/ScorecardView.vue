@@ -31,7 +31,7 @@ const groups = computed(() => {
     { title: '按建议类型', hint: '买、卖、继续拿着，哪一类更准', rows: data.by_action },
     { title: '按哪份计划', hint: '早盘、午盘、晚间计划各自的成绩', rows: data.by_source },
     { title: '按模型看法', hint: '数字人的建议和量化模型一致或相反时，谁对得多', rows: data.by_model },
-    { title: '按有没有照做', hint: '照做的和没照做的建议，结果有没有差别', rows: data.by_followed },
+    { title: '按成交登记分组', hint: '缺回报保留待核，部分成交也计入已有登记', rows: data.by_followed },
     { title: '按股数', hint: '数字人改了代码建议的股数时，建议本身准不准', rows: data.by_size },
   ].filter((group) => group.rows.length)
 })
@@ -284,7 +284,7 @@ watch(
               <th>建议</th>
               <th>来自</th>
               <th>模型</th>
-              <th>照做</th>
+              <th>成交回报</th>
               <th>到期日</th>
               <th class="num">这只股票</th>
               <th class="num">全市场</th>
@@ -300,7 +300,7 @@ watch(
               <td>{{ item.action_label }}</td>
               <td>{{ item.plan_source }}</td>
               <td>{{ modelLabel(item.model_view) }}</td>
-              <td>{{ item.followed ? '是' : '否' }}</td>
+              <td>{{ item.followed ? '已登记' : item.action === 'hold' ? '无需成交' : '待核' }}</td>
               <td class="num-left">{{ day(item.due_date) }}</td>
               <td class="num" :class="tone(item.stock_return)">{{ signed(item.stock_return) }}</td>
               <td class="num" :class="tone(item.market_return)">{{ signed(item.market_return) }}</td>

@@ -476,7 +476,7 @@ class SchedulerDeliveryTests(unittest.TestCase):
             patch.object(
                 rhythm_scheduler,
                 "_run_agent_report",
-                return_value=("report-1", 17, "报告正文预览", "签名校验失败"),
+                return_value=rhythm_scheduler.ReportResult("report-1", 17, "报告正文预览", "签名校验失败", None),
             ),
         ):
             rhythm_scheduler._execute_job("report-job", "run-1")
@@ -489,6 +489,19 @@ class SchedulerDeliveryTests(unittest.TestCase):
             self.assertEqual(run.notification_id, 17)
             self.assertIn("签名校验失败", run.error)
             self.assertEqual(job.last_status, "failed")
+
+    def test_report_warning_is_visible_and_preserves_the_full_report(self):
+        result = rhythm_scheduler.ReportResult("report-1", 17, "正文" * 800, None, "计划未生效，没有到价提醒")
+        with patch.object(rhythm_scheduler, "SessionLocal", self.SessionFactory), patch.object(
+            rhythm_scheduler, "_run_agent_report", return_value=result
+        ):
+            rhythm_scheduler._execute_job("report-job", "run-1")
+        with self.SessionFactory() as db:
+            run = db.scalar(select(JobRun).where(JobRun.run_id == "run-1"))
+            job = db.scalar(select(ScheduledJob).where(ScheduledJob.job_key == "report-job"))
+            self.assertEqual((run.status, job.last_status), ("warning", "warning"))
+            self.assertEqual(run.error, result.warning)
+            self.assertEqual(run.output_content, result.answer)
 
     def test_due_job_claiming_never_exceeds_available_capacity(self) -> None:
         with self.SessionFactory() as db:

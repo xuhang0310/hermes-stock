@@ -29,6 +29,12 @@ SELL_ACTIONS = frozenset({"sell", "reduce"})
 NO_TRIGGER_ACTIONS = frozenset({"hold", "cancel"})
 MARKET_CLOSE = time(15, 0)
 
+
+def report_prompt(template: str) -> str:
+    """兼容现有的定时任务模板，缺少回报只能标为待核。"""
+    return (template.replace("上午的单子我没说成交，就当没成交", "上午的单子无成交回报一律待核")
+            .replace("计划没执行就写没执行", "只有明确确认未执行才写未执行，缺回报写待核"))
+
 # 内置任务按 job_key，用户自建任务（job_key 是随机的）按名称。
 _JOB_KEY_SOURCES = {
     "evening-daily-2200": "evening",

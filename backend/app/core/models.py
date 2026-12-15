@@ -115,6 +115,7 @@ class PositionAccount(Base):
     sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     total_asset: Mapped[float | None] = mapped_column(Float)
     available_cash: Mapped[float | None] = mapped_column(Float)
+    cash_unverified: Mapped[bool | None] = mapped_column(Boolean)
     holding_market_value: Mapped[float | None] = mapped_column(Float)
     total_pnl: Mapped[float | None] = mapped_column(Float)
     day_pnl: Mapped[float | None] = mapped_column(Float)
@@ -215,6 +216,9 @@ class PositionTrade(Base):
     quantity: Mapped[float | None] = mapped_column(Float)  # 本次变动量（正数）
     price: Mapped[float | None] = mapped_column(Float)  # 本次成交价
     amount: Mapped[float | None] = mapped_column(Float)  # quantity * price
+    fees: Mapped[float | None] = mapped_column(Float)  # None 表示未核实，0 表示确认无费用
+    executed_at: Mapped[datetime | None] = mapped_column(DateTime)  # 成交时刻，UTC
+    price_estimated: Mapped[bool | None] = mapped_column(Boolean)
     source_type: Mapped[str] = mapped_column(String(40), nullable=False, default="manual")
     created_by: Mapped[str | None] = mapped_column(String(80))
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())

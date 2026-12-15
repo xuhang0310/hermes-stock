@@ -8,9 +8,10 @@ from typing import Any
 from sqlalchemy import desc, func, select, update
 
 from backend.app.data.broker_presets import broker_code_for_name, broker_name_for
-from backend.app.core.models import DailyBar, Position, PositionAccount, PositionHoldingSnapshot, SystemLog
+from backend.app.core.models import Position, PositionAccount, PositionHoldingSnapshot, SystemLog
 from backend.app.data._helpers import dt
 from backend.app.data.errors import PositionNotFoundError
+from backend.app.data.position_day import day_results
 
 
 class PositionAccountMixin:
@@ -109,12 +110,13 @@ class PositionAccountMixin:
         return account
 
     # ---- 券商账户与资金 ------------------------------------------------ #
-    def _recompute_account_funds(self, account: PositionAccount) -> None:
+    def _recompute_account_funds(self, account: PositionAccount, *, quotes: dict | None = None,
+                                 now: datetime | None = None) -> None:
         """按该账户各标的最新快照重算持仓市值/累计浮盈/当日盈亏；总资产=可用现金+市值。
 
         - available_cash 由用户维护（update_account_funds 写入），是资金模型的输入
         - total_asset = available_cash + holding_market_value（系统算，买入后市值变→总资产联动）
-        - day_pnl = Σ (daily_bars 最新 close − pre_close) × 持仓量（今日 vs 昨日收盘）
+        - day_pnl 包括当日清仓，扣成交费用，不含现金转入转出。
         """
         ordered = self.db.scalars(
             select(PositionHoldingSnapshot)
@@ -136,22 +138,11 @@ class PositionAccountMixin:
         hmv = round(sum(s.market_value or 0 for s in open_snaps), 4)
         account.holding_market_value = hmv
         account.total_pnl = round(sum(s.floating_pnl or 0 for s in open_snaps), 4)
-        # 实时同步已把 (最新价 - 昨收) × 持仓量写入快照；只对缺失值回退到日线。
-        # 否则每分钟行情同步后，账户汇总会被旧的日线收盘价重新覆盖。
-        day_pnl = 0.0
-        for s in open_snaps:
-            if s.day_pnl is not None:
-                day_pnl += float(s.day_pnl)
-                continue
-            bar = self.db.scalar(
-                select(DailyBar)
-                .where(DailyBar.symbol == s.symbol)
-                .order_by(desc(DailyBar.trade_date), desc(DailyBar.id))
-                .limit(1)
-            )
-            if bar and bar.close is not None and bar.pre_close is not None:
-                day_pnl += (float(bar.close) - float(bar.pre_close)) * (s.position_quantity or 0)
-        account.day_pnl = round(day_pnl, 4)
+        results = day_results(self.db, snaps, quotes=quotes, now=now)
+        for snap in snaps:
+            snap.day_pnl = results[snap.id].value
+        account.day_pnl_estimated = any(row.estimated for row in results.values())
+        account.day_pnl = round(sum(row.value or 0 for row in results.values()), 4)
         # 现金未知时仍以持仓市值作为账户资产下限，避免账户和总览资产被整项漏算。
         # 一旦用户维护可用现金，继续使用“现金 + 持仓市值”的完整口径。
         account.total_asset = round((account.available_cash or 0) + hmv, 4)
@@ -183,6 +174,7 @@ class PositionAccountMixin:
             "holding_market_value": account.holding_market_value,
             "total_pnl": account.total_pnl,
             "day_pnl": account.day_pnl,
+            "day_pnl_estimated": getattr(account, "day_pnl_estimated", True),
             "holding_count": holding_count,
             "fund_updated_at": dt(account.fund_updated_at),
             "remark": account.remark,
@@ -277,6 +269,7 @@ class PositionAccountMixin:
         if account is None or not self._owns(account):
             raise PositionNotFoundError("账户不存在")
         account.available_cash = float(available_cash) if available_cash is not None else None
+        account.cash_unverified = available_cash is None
         self._recompute_account_funds(account)
         account.fund_updated_at = datetime.now()
         self.db.add(
@@ -322,6 +315,7 @@ class PositionAccountMixin:
             "holding_market_value": round(sum(a.holding_market_value or 0 for a in accounts), 2),
             "total_pnl": round(sum(a.total_pnl or 0 for a in accounts), 2),
             "day_pnl": round(sum(a.day_pnl or 0 for a in accounts), 2),
+            "day_pnl_estimated": any(a.day_pnl_estimated for a in accounts),
             "holding_count": self.db.scalar(count_query) or 0,
         }
 

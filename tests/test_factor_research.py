@@ -67,7 +67,8 @@ class FactorResearchTests(unittest.TestCase):
         self.engine.dispose()
 
     def test_registry_contains_all_vendored_factors(self) -> None:
-        health = factor_health()
+        with patch("backend.app.quant.tushare_factor_service.SessionLocal", self.SessionFactory):
+            health = factor_health()
         self.assertEqual(health["loaded"], 462)
         self.assertEqual(health["failed"], 0)
         self.assertEqual(health["zoos"]["alpha101"], 101)

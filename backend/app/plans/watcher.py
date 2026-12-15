@@ -20,7 +20,9 @@ from backend.app.plans import rules
 from backend.app.plans.service import (
     account_labels,
     beijing_time,
+    funding_blocker,
     open_holdings,
+    plan_items,
     reconcile_owner,
     to_utc,
 )
@@ -134,12 +136,39 @@ def _send_due_alerts(quotes: dict[str, dict[str, Any]], now: datetime, *, sessio
                 TradePlanItem.triggered_at.is_not(None),
                 TradePlanItem.triggered_at >= now_utc - _NOTIFY_RETRY_WINDOW,
                 TradePlanItem.notified_at.is_(None),
+                TradePlanItem.status == "triggered",
+                TradePlanItem.valid_until >= now.date().isoformat(),
+                TradePlan.status == "active",
             )
             .order_by(TradePlanItem.triggered_at, TradePlanItem.id)
         ).all()
         groups: dict[tuple[int, str | None], list[tuple[TradePlanItem, TradePlan]]] = {}
+        versions: dict[str, list[TradePlanItem]] = {}
         for item, plan in rows:
+            if plan.plan_id not in versions:
+                versions[plan.plan_id] = plan_items(db, plan.plan_id)
+            if funding_blocker(db, item, versions[plan.plan_id]):
+                continue
+            # 重跑或午盘沿用同一天的条件，不再次推送。不同账户、方向或改价、改量仍独立提醒。
+            prior = db.scalar(
+                select(TradePlanItem.notified_at).where(
+                    TradePlanItem.owner_user_id == item.owner_user_id,
+                    TradePlanItem.account_id == item.account_id,
+                    TradePlanItem.plan_id != item.plan_id,
+                    TradePlanItem.symbol == item.symbol,
+                    TradePlanItem.action == item.action,
+                    TradePlanItem.trigger_type == item.trigger_type,
+                    TradePlanItem.trigger_price == item.trigger_price,
+                    TradePlanItem.quantity == item.quantity,
+                    TradePlanItem.notified_at >= to_utc(now.replace(hour=0, minute=0, second=0, microsecond=0)),
+                ).limit(1)
+            )
+            if prior is not None:
+                item.notified_at = prior
+                continue
             groups.setdefault((item.owner_user_id, plan.push_channel_key), []).append((item, plan))
+        if not groups and db.dirty:
+            db.commit()
         for (owner, channel), group in groups.items():
             if not channel:
                 # 这份计划的任务没配推送通道：没地方发，也不再重试
@@ -194,6 +223,9 @@ def alert_content(
         source = rules.SOURCE_LABELS.get(plan.source, "计划")
         plan_text = rules.describe_plan(item.action, item.trigger_type, item.trigger_price, item.quantity)
         block = f"{first}\n碰到{source}：{plan_text}"
+        block += f"\n计划编号 {plan.plan_id[:8]} · 成交回报待核"
+        if item.funding_note:
+            block += f"\n资金前提：{item.funding_note}（已核对系统登记的卖出与可用现金）"
         flag = open_flags(db, item.owner_user_id, {item.symbol}, plan.activated_at).get(item.symbol)
         if flag is not None:
             block += f"\n⚠ 计划之后出了消息，计划还没考虑：{flag_text(flag)}"

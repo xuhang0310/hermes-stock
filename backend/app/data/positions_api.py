@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 from collections.abc import AsyncIterator
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -63,6 +64,8 @@ class PositionHoldingIn(BaseModel):
     today_sell_quantity: float | None = Field(default=None, ge=0)
     cost_price: float | None = Field(default=None, ge=0)
     execution_price: float | None = Field(default=None, ge=0)
+    fees: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    executed_at: datetime | None = None
     cost_amount: float | None = Field(default=None, ge=0)
     latest_price: float | None = Field(default=None, ge=0)
     market_value: float | None = Field(default=None, ge=0)
@@ -261,6 +264,29 @@ def position_trades(
         limit=limit,
         include_imports=include_imports,
     )
+
+
+class PositionReceiptIn(BaseModel):
+    account_id: int = Field(gt=0)
+    trade_id: int | None = Field(default=None, gt=0)
+    symbol: str = Field(min_length=6, max_length=24)
+    action: str
+    quantity: float = Field(gt=0, allow_inf_nan=False)
+    price: float = Field(gt=0, allow_inf_nan=False)
+    fees: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    executed_at: datetime
+
+
+@router.post("/api/positions/trades/receipt")
+def record_position_receipt(
+    payload: PositionReceiptIn,
+    repository: StockRepository = Depends(get_repo),
+    context: AuthContext = Depends(require_permission("data:write")),
+) -> dict:
+    try:
+        return repository.for_user(context.user.id).record_position_receipt(**payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.delete("/api/positions/trades/{trade_id}")

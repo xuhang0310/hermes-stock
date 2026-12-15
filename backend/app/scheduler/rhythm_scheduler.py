@@ -33,7 +33,8 @@ from backend.app.agent_runtime.profile_access import target_roles_allow
 from backend.app.ai.plain_rewrite import rewrite_plain
 from backend.app.data.share_service import ShareSpec, create_share_link
 from backend.app.feishu.feishu import SKIPPED, send_feishu
-from backend.app.plans.rules import MARKET_CLOSE, plan_source_for_job
+from backend.app.plans.rules import MARKET_CLOSE, plan_source_for_job, report_prompt
+from backend.app.plans.reports import ReportResult, archive_report, plan_context
 from backend.app.plans.service import (
     PLAN_SAVE_INSTRUCTION,
     ActivationResult,
@@ -661,12 +662,23 @@ def _run_agent_report(
     snap: dict,
     now: datetime,
     job_run_id: str,
-) -> tuple[str, int | None, str, str | None]:
+) -> ReportResult:
     plan_source = plan_source_for_job(snap.get("job_key"), snap.get("name"))
     if plan_source:
         snap = {**snap, "trade_plan_source": plan_source}
-    question = _render(snap["prompt_template"], now) or snap["name"]
+    question = report_prompt(_render(snap["prompt_template"], now) or snap["name"])
     question = f"{question}\n\n执行约束：{_scheduled_execution_constraints(str(snap['job_key']), plan_source)}"
+    if plan_source:
+        question += "\n定稿报告与版本由系统自动归档，不要自行写入或覆盖报告文件，仍须调用 save_trade_plan。"
+    if plan_source or "提醒" in snap["name"]:
+        question += ("\n成交核对规则优先于模板：触价不等于成交。无回报标待核，部分成交列实际数量。"
+                     "依赖卖出款时，前笔全额成交和同账户现金可用必须分别核实，缺一项标条件待核。")
+    if snap.get("owner_user_id") and (plan_source in {"midday", "evening"} or "提醒" in snap["name"]):
+        with SessionLocal() as session:
+            versions = plan_context(session, int(snap["owner_user_id"]), now.date().isoformat(),
+                                    history=plan_source == "evening")
+        if versions:
+            question += f"\n\n{versions}"
     if plan_source == "evening":
         reconciliation = _plan_reconciliation_block(snap, now)
         if reconciliation:
@@ -687,11 +699,13 @@ def _run_agent_report(
 
     report_id = f"rhythm-{job_run_id}"
     plan_meta: dict[str, Any] = {}
+    warnings: list[str] = []
     if plan_source:
         plan_result = _finish_trade_plan(snap, answer, now, job_run_id, report_id)
         if plan_result.plan_url:
             plan_meta = {"plan_url": plan_result.plan_url, "plan_stats": plan_result.stats}
         if plan_result.note:
+            warnings.append(plan_result.note)
             answer = f"{answer}\n\n---\n\n{plan_result.note}"
     else:
         plan_meta = _current_plan_meta(snap, now)
@@ -704,6 +718,15 @@ def _run_agent_report(
     notification_id: int | None = None
     notification_error: str | None = None
     with SessionLocal() as session:
+        if plan_source and snap.get("owner_user_id"):
+            try:
+                archive_report(session, int(snap["owner_user_id"]), now, plan_source, job_run_id,
+                               plan_result.plan_id, answer)
+            except Exception as exc:
+                session.rollback()
+                _log("WARNING", "计划报告文件归档失败", {"run_id": job_run_id, "error": str(exc)[:240]})
+                warnings.append("工作区归档失败，请从执行历史查看报告。")
+                answer += "\n\n" + warnings[-1]
         profile = session.scalar(
             select(DigitalHumanProfile).where(DigitalHumanProfile.code == snap["digital_human_code"]).limit(1)
         )
@@ -770,7 +793,7 @@ def _run_agent_report(
             notification_id = notification.id
             if notification.status not in ("sent", SKIPPED):
                 notification_error = notification.error or "飞书未确认发送成功"
-    return report_id, notification_id, answer, notification_error
+    return ReportResult(report_id, notification_id, answer, notification_error, " ".join(warnings) or None)
 
 
 _TOPNEWS_VERDICT = re.compile(r"市场定性：\s*([^|｜\n]+?)\s*[|｜][^\n]*\n[ \t]*([^\n]*)")
@@ -1101,9 +1124,6 @@ def _run_position_price_sync_locked(now: datetime) -> str:
                 snap.floating_pnl = round(snap.market_value - float(cost_amount), 4)
                 if float(cost_amount):
                     snap.floating_pnl_pct = round(snap.floating_pnl / float(cost_amount) * 100, 4)
-            pre_close = quote.get("pre_close")
-            if pre_close:
-                snap.day_pnl = round((price - float(pre_close)) * qty, 4)
             updated += 1
             if snap.account_id:
                 touched_accounts.add(snap.account_id)
@@ -1112,7 +1132,7 @@ def _run_position_price_sync_locked(now: datetime) -> str:
         for acc_id in sorted(touched_accounts):
             account = session.get(PositionAccount, acc_id)
             if account is not None:
-                repo._recompute_account_funds(account)
+                repo._recompute_account_funds(account, quotes=quotes, now=now)
                 account.fund_updated_at = now
         session.commit()
 
@@ -1492,14 +1512,17 @@ def _execute_job(job_key: str, run_id: str) -> None:
 
             output_content = run_ingest()
         elif snapshot["job_kind"] in {"agent_report", "agent_task"}:
-            report_id, notification_id, output_content, push_error = _run_agent_report(
+            report_id, notification_id, output_content, push_error, warning = _run_agent_report(
                 snapshot,
                 ran_at,
                 run_id,
             )
+            if warning:
+                status = "warning"
+                error = warning
             if push_error:
                 status = "failed"
-                error = f"报告已生成，但飞书任务群推送失败: {push_error}"
+                error = f"{warning or ''}报告已生成，但飞书任务群推送失败: {push_error}"
             else:
                 extraction_mode = str(
                     snapshot.get("task_extraction_mode") or "structured_tool"

@@ -172,7 +172,7 @@ function isSharedJob(job: ScheduleJob) {
 }
 
 function lastErrorText(job: ScheduleJob) {
-  if (job.last_status !== 'failed' || !job.last_error) return ''
+  if (!['failed', 'warning'].includes(job.last_status || '') || !job.last_error) return ''
   const error = job.last_error
   if (/timed out|timeout|超时/i.test(error)) return '运行超时'
   if (/Error code: \d+|toapis|rate limit|overloaded/i.test(error)) return '模型服务出错'
@@ -181,6 +181,7 @@ function lastErrorText(job: ScheduleJob) {
 
 function statusText(value: string | null) {
   if (value === 'success') return '成功'
+  if (value === 'warning') return '有异常'
   if (value === 'failed') return '失败'
   if (value === 'running') return '运行中'
   if (value === 'skipped') return '已跳过'
@@ -209,7 +210,7 @@ function runPreview(run: JobRun) {
 }
 
 function runDetail(run: JobRun) {
-  return run.error || run.output_content || run.output_preview || '本次运行没有输出内容。'
+  return run.output_content || run.error || run.output_preview || '本次运行没有输出内容。'
 }
 
 async function openRunDetail(run: JobRun) {
@@ -665,6 +666,7 @@ onUnmounted(() => {
             <option value="">全部状态</option>
             <option value="success">成功</option>
             <option value="failed">失败</option>
+            <option value="warning">有异常</option>
             <option value="running">运行中</option>
             <option value="skipped">已跳过</option>
           </select>
