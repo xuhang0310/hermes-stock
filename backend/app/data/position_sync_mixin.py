@@ -19,7 +19,7 @@ from backend.app.core.models import (
     PositionTrade,
     SystemLog,
 )
-from backend.app.data._helpers import dt
+from backend.app.data._helpers import db_timestamp
 from backend.app.data.errors import PositionNotFoundError
 
 SYNC_SOURCE_TYPE = "screenshot_sync"
@@ -192,7 +192,7 @@ class PositionSyncMixin:
                 "available_cash": account.available_cash,
                 "total_asset": account.total_asset,
                 "holding_market_value": account.holding_market_value,
-                "fund_updated_at": dt(account.fund_updated_at),
+                "fund_updated_at": db_timestamp(account.fund_updated_at, mysql=True),
             },
             "funds_after": funds_after if any(value is not None for value in funds_after.values()) else None,
             "apply_funds_default": funds.get("available_cash") is not None,

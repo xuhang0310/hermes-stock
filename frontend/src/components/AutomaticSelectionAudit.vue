@@ -1240,7 +1240,7 @@ onBeforeUnmount(() => {
             <p v-if="strategyAction === 'promote'" class="promotion-evidence-notice" role="note">
               系统要求：至少有 1 期已到期、数据覆盖达标的 5 日表现。这只是最低门槛，不代表策略已被证明有效。
             </p>
-            <p>{{ strategyAction === 'promote' ? '确认后，普通用户看到的每日选股将改用这个方案；原正式方案转为试运行，操作会留痕。' : '停用后不再每天运行，但历史结果仍保留。' }}</p>
+            <p>{{ strategyAction === 'promote' ? '确认后，原正式方案转为试运行。默认展示仍按已有结果选择，操作会留痕。' : '停用后不再每天运行，但历史结果仍保留。' }}</p>
           </div>
 
           <footer>

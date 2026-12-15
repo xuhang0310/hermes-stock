@@ -98,7 +98,7 @@ class AgentRunExecutor:
                         )
                     else:
                         outcome = await run_legacy(
-                            request_payload=request_payload,
+                            request_payload={**request_payload, "run_id": run_id},
                             emit=sink.emit,
                             is_cancelled=is_cancelled,
                         )

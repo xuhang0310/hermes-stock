@@ -6,7 +6,12 @@ from typing import Any
 from sqlalchemy import desc, func, select
 
 from backend.app.core.models import AgentProfile, AgentReport, AgentTask, Instrument, RiskCheck
-from backend.app.data._helpers import dt
+from backend.app.data._helpers import db_timestamp, dt
+
+
+def official_risk():
+    return (func.coalesce(RiskCheck.event_id, "").not_like("demo-%")
+            & func.coalesce(RiskCheck.report_id, "").not_like("demo-%"))
 
 
 class AgentMixin:
@@ -52,12 +57,12 @@ class AgentMixin:
             for item in rows
         ]
 
-    def reports(self, limit: int = 50) -> list[dict[str, Any]]:
+    def reports(self, limit: int = 50, *, official_only: bool = False) -> list[dict[str, Any]]:
         rows = self.db.execute(
             select(AgentReport, AgentProfile.display_name, Instrument.name.label("symbol_name"))
             .outerjoin(AgentProfile, AgentProfile.agent_name == AgentReport.agent_name)
             .outerjoin(Instrument, Instrument.symbol == AgentReport.symbol)
-            .where(self._owner_clause(AgentReport))
+            .where(self._owner_clause(AgentReport), AgentReport.report_id.not_like("demo-%") if official_only else True)
             .order_by(desc(AgentReport.created_at))
             .limit(limit)
         ).all()
@@ -73,7 +78,7 @@ class AgentMixin:
                 "risk_points": item.risk_points,
                 "action_suggestion": item.action_suggestion,
                 "model_name": item.model_name,
-                "created_at": dt(item.created_at),
+                "created_at": db_timestamp(item.created_at, mysql=self.db.get_bind().dialect.name == "mysql"),
             }
             for item, display_name, symbol_name in rows
         ]
@@ -108,15 +113,20 @@ class AgentMixin:
             "action_suggestion": item.action_suggestion,
             "content": item.content,
             "model_name": item.model_name,
-            "created_at": dt(item.created_at),
-            "updated_at": dt(item.updated_at),
+            "created_at": db_timestamp(item.created_at, mysql=self.db.get_bind().dialect.name == "mysql"),
+            "updated_at": db_timestamp(item.updated_at, mysql=self.db.get_bind().dialect.name == "mysql"),
         }
 
-    def risk_checks(self, limit: int = 50) -> list[dict[str, Any]]:
+    def risk_checks(self, limit: int = 50, *, since=None, until=None) -> list[dict[str, Any]]:
+        conditions = [self._owner_clause(RiskCheck), official_risk()]
+        if since is not None:
+            conditions.append(RiskCheck.created_at >= since)
+        if until is not None:
+            conditions.append(RiskCheck.created_at <= until)
         rows = self.db.execute(
             select(RiskCheck, Instrument.name.label("symbol_name"))
             .outerjoin(Instrument, Instrument.symbol == RiskCheck.symbol)
-            .where(self._owner_clause(RiskCheck))
+            .where(*conditions)
             .order_by(desc(RiskCheck.created_at))
             .limit(limit)
         ).all()
@@ -132,7 +142,7 @@ class AgentMixin:
                 "position_limit": item.position_limit,
                 "stop_condition": item.stop_condition,
                 "cool_down_required": int(item.cool_down_required),
-                "created_at": dt(item.created_at),
+                "created_at": db_timestamp(item.created_at, mysql=self.db.get_bind().dialect.name == "mysql"),
             }
             for item, symbol_name in rows
         ]

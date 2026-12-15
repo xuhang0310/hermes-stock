@@ -530,9 +530,11 @@ def strategy_comparison(*, limit: int = 60, trade_date: str | None = None) -> di
         presented.append({
             "strategy_id": sid, "strategy_key": strategy["strategy_key"], "name": strategy["name"],
             "lifecycle_state": strategy["lifecycle_state"], "is_official": bool(strategy.get("is_official")),
+            "version": strategy["version"],
             "is_default_display": sid == default_id,
             "validation_status": "validated" if validated else "unvalidated",
-            "validation_label": "历史两关通过" if validated else "挑战者观察中（未验证）",
+            "validation_label": "历史两关通过" if validated else (
+                "未验证" if strategy.get("is_official") else "挑战者观察中（未验证）"),
             "method_brief": _comparison_method(config),
             "rebalance_mode": "periodic" if rule else "daily",
             "rebalance_every_days": int(rule["every_days"]) if rule else None,
@@ -541,14 +543,17 @@ def strategy_comparison(*, limit: int = 60, trade_date: str | None = None) -> di
             "portfolio_profile": profile,
             "horizons": [_horizon_summary(horizon, rows) for horizon in EVALUATION_HORIZONS],
         })
-    dates = sorted(set.intersection(*(set(rows) for rows in history.values()))) if history else []
+    dates = sorted(set.intersection(*(set(rows) for rows in history.values()))) if len(history) >= 2 else []
     standings = []
     for strategy in presented:
         sid = strategy["strategy_id"]
         if sid not in history or not dates:
             continue
         stats = _horizon_summary(5, [history[sid][day] for day in dates])
+        sizes = [history[sid][day]["evaluations"][5].get("benchmark_count") for day in dates]
+        complete = all(n and n > 0 for n in sizes)
         standings.append({
+            "benchmark_min": min(sizes) if complete else None, "benchmark_max": max(sizes) if complete else None,
             "strategy_id": sid, "strategy_key": strategy["strategy_key"], "name": strategy["name"],
             "periods": stats["completed"],
             **{key: stats[key] for key in ("wins", "win_rate", "avg_basket_return", "avg_benchmark_return",
@@ -568,6 +573,8 @@ def strategy_comparison(*, limit: int = 60, trade_date: str | None = None) -> di
         })
     return {
         "as_of_trade_date": as_of, "disclaimer": DISCLAIMER, "strategies": presented,
+        "latest_run": repository.latest_comparison_run(list(indices)),
+        "latest_completed_run": repository.latest_comparison_run(list(indices), completed=True),
         "common_window": {
             "horizon": 5, "strategy_ids": sorted(history), "common_dates_count": len(dates),
             "first_trade_date": dates[0] if dates else None, "last_trade_date": dates[-1] if dates else None,

@@ -13,6 +13,8 @@ from backend.app.core.models import (
     AgentToolApproval,
     AiChatSession,
     DailyBar,
+    IndexDailyBar,
+    MarketTradingCalendar,
     Event,
     EventEvidence,
     Instrument,
@@ -25,7 +27,8 @@ from backend.app.core.models import (
     WatchlistItem,
 )
 from backend.app.core.settings import settings
-from backend.app.data._helpers import dt, parse_json, system_log_out
+from backend.app.data._helpers import db_timestamp, dt, parse_json, system_log_out
+from backend.app.data.agent_mixin import official_risk
 from backend.app.data.position_day import day_results
 
 
@@ -117,6 +120,9 @@ def _position_risk_state(
         level, label = "medium", "浮亏较大"
     elif stop_distance is None:
         level, label = "medium", "未设止损"
+    elif check_level == "unchecked":
+        level, label = "medium", "未检查"
+        reasons.append("近24小时无正式风控记录")
     else:
         level, label = "low", "安全"
     return {"level": level, "label": label, "reason": "，".join(reasons)}
@@ -201,10 +207,14 @@ def _approval_preview(row: AgentToolApproval) -> str:
 
 
 class SystemMixin:
-    def _visible_event_clause(self):
-        if self.owner_user_id is None:
-            return Event.id.is_not(None)
-        return or_(Event.owner_user_id == self.owner_user_id, Event.owner_user_id.is_(None))
+    def _db_time(self, value: datetime | None) -> str | None:
+        return db_timestamp(value, mysql=self.db.get_bind().dialect.name == "mysql")
+
+    def _visible_event_clause(self, *, official_only: bool = False):
+        visible = or_(Event.owner_user_id == self.owner_user_id, Event.owner_user_id.is_(None)) if self.owner_user_id is not None else True
+        if not official_only:
+            return visible
+        return Event.event_id.not_like("demo-%") & Event.source_type.notin_(("demo", "sample")) & visible
 
     def health(self) -> dict[str, Any]:
         return {
@@ -221,26 +231,33 @@ class SystemMixin:
 
     def dashboard(self, user_id: int | None = None) -> dict[str, Any]:
         now = _now_shanghai()
-        utc_now = datetime.utcnow()
-        day_start = datetime.combine(now.date(), time.min) - timedelta(hours=8)
-        last_24h = utc_now - timedelta(hours=24)
+        from backend.app.plans.reports import dashboard_plan
+
+        utc_now = now - timedelta(hours=8)
+        clock = now if self.db.get_bind().dialect.name == "mysql" else utc_now
+        day_start = datetime.combine(now.date(), time.min) - (now - clock)
+        last_24h = clock - timedelta(hours=24)
 
         positions = self.positions()
         summary = self._dashboard_portfolio(positions)
-        reports = self.reports(limit=20)
-        risk_checks = self.risk_checks(limit=30)
+        reports = self.reports(limit=20, official_only=True)
+        risk_checks = self.risk_checks(limit=30, since=last_24h, until=clock)
         enriched_positions = self._dashboard_positions(
             positions, reports, risk_checks, total_asset=summary.get("total_asset")
         )
         market = self._dashboard_market()
         runtime = self._dashboard_runtime()
         approvals = self._dashboard_approvals(user_id, utc_now)
-        risk_events = self._dashboard_risk_events()
+        risk_events = self._dashboard_risk_events(last_24h, clock)
+        watch_count, watch_records = self.db.execute(
+            select(func.count(func.distinct(WatchlistItem.symbol)), func.count(WatchlistItem.id))
+            .where(WatchlistItem.status == "active", self._owner_clause(WatchlistItem))
+        ).one()
 
         risk_counts = {"high": 0, "medium": 0, "low": 0}
         for level, total in self.db.execute(
             select(RiskCheck.risk_level, func.count())
-            .where(RiskCheck.created_at >= last_24h, self._owner_clause(RiskCheck))
+            .where(RiskCheck.created_at.between(last_24h, clock), self._owner_clause(RiskCheck), official_risk())
             .group_by(RiskCheck.risk_level)
         ).all():
             risk_counts[_risk_level(level)] += int(total)
@@ -289,18 +306,13 @@ class SystemMixin:
             "disclaimer": "仅供研究与复盘，不自动下单，不构成投资建议",
             "counts": {
                 "open_positions": summary.get("holding_count") or 0,
-                "watchlist": self.db.scalar(
-                    select(func.count(WatchlistItem.id)).where(
-                        WatchlistItem.status == "active",
-                        self._owner_clause(WatchlistItem),
-                    )
-                )
-                or 0,
+                "watchlist": watch_count,
+                "watchlist_records": watch_records,
                 "l0_events": self.db.scalar(
-                    select(func.count(Event.id)).where(Event.level == "L0", self._visible_event_clause())
+                    select(func.count(Event.id)).where(Event.level == "L0", self._visible_event_clause(official_only=True))
                 ) or 0,
                 "reports": self.db.scalar(
-                    select(func.count(AgentReport.id)).where(self._owner_clause(AgentReport))
+                    select(func.count(AgentReport.id)).where(self._owner_clause(AgentReport), AgentReport.report_id.not_like("demo-%"))
                 ) or 0,
                 "high_risk_24h": risk_counts["high"],
                 "pending_approvals": len(approvals),
@@ -311,8 +323,13 @@ class SystemMixin:
                 "day_pnl_pct": day_pnl_pct,
             },
             "market": market,
-            "risk_summary": {**risk_counts, "since": dt(last_24h)},
+            "plan_summary": dashboard_plan(self.db, self.owner_user_id, now.date().isoformat()),
+            "risk_summary": {**risk_counts, "checked": bool(sum(risk_counts.values())), "since": self._db_time(last_24h)},
             "risk_events": risk_events,
+            "risk_samples": [{"id": sample.id, "title": sample.finding, "created_at": self._db_time(sample.created_at)}
+                             for sample in self.db.scalars(select(RiskCheck).where(
+                                 self._owner_clause(RiskCheck), ~official_risk()
+                             ).order_by(RiskCheck.created_at.desc()).limit(5))],
             "recent_events": self.events(limit=8),
             "positions": enriched_positions,
             "reports": reports[:5],
@@ -338,6 +355,7 @@ class SystemMixin:
                 "reports": self.db.scalar(
                     select(func.count(AgentReport.id)).where(
                         AgentReport.created_at >= day_start,
+                        AgentReport.report_id.not_like("demo-%"),
                         self._owner_clause(AgentReport),
                     )
                 )
@@ -416,7 +434,7 @@ class SystemMixin:
             ),
             "holding_count": len(open_symbols),
             "fund_updated_at": max(
-                (_utc_iso(account.fund_updated_at) for account in accounts if account.fund_updated_at),
+                (_local_iso(account.fund_updated_at) for account in accounts if account.fund_updated_at),
                 default=None,
             ),
         }
@@ -455,7 +473,7 @@ class SystemMixin:
             latest_risk = risk_by_symbol.get(str(row.get("symbol") or ""))
             risk_state = _position_risk_state(
                 stop_distance=stop_distance,
-                check_level=_risk_level(latest_risk.get("risk_level") if latest_risk else None),
+                check_level=_risk_level(latest_risk.get("risk_level")) if latest_risk else "unchecked",
                 floating_pnl_pct=row.get("floating_pnl_pct"),
             )
 
@@ -487,8 +505,7 @@ class SystemMixin:
         价格同步只改快照里的价格、不改 captured_at，只看快照时间会一直停在最后一次录入/交易。
         """
         candidates: list[datetime] = [
-            # 快照时间是库里的 UTC 裸时间
-            datetime.fromisoformat(str(item["updated_at"])).replace(tzinfo=timezone.utc)
+            datetime.fromisoformat(str(item["updated_at"]))
             for item in positions
             if item.get("updated_at")
         ]
@@ -498,72 +515,51 @@ class SystemMixin:
         if sync_job is not None and sync_job.last_run_at and sync_job.last_status == "success":
             # 调度器按北京墙钟时间记 last_run_at
             candidates.append(sync_job.last_run_at.replace(tzinfo=SHANGHAI_TZ))
+        candidates = [c if c.tzinfo else c.replace(tzinfo=SHANGHAI_TZ) for c in candidates]
         return max(candidates).isoformat() if candidates else None
 
     def _dashboard_market(self) -> dict[str, Any]:
-        symbols = [item[0] for item in INDEX_SPECS]
-        ranked = (
-            select(
-                DailyBar.symbol.label("symbol"),
-                DailyBar.trade_date.label("trade_date"),
-                DailyBar.close.label("close"),
-                DailyBar.change_pct.label("change_pct"),
-                DailyBar.source.label("source"),
-                DailyBar.created_at.label("created_at"),
-                func.row_number()
-                .over(partition_by=DailyBar.symbol, order_by=(desc(DailyBar.trade_date), desc(DailyBar.id)))
-                .label("rank"),
-            )
-            .where(DailyBar.symbol.in_(symbols))
-            .subquery()
-        )
-        rows = self.db.execute(
-            select(ranked).where(ranked.c.rank <= 14).order_by(ranked.c.symbol, ranked.c.trade_date)
-        ).mappings().all()
-        by_symbol: dict[str, list[Any]] = {symbol: [] for symbol in symbols}
-        for row in rows:
-            by_symbol[str(row["symbol"])].append(row)
-
-        # 缓存为空时主动从 TuShare 拉取并缓存（指数数据量小，可接受首次加载开销）
-        if all(not by_symbol[s] for s in symbols):
-            from backend.app.market.stock_tools import get_index_daily
-
-            for symbol, _name in INDEX_SPECS:
-                try:
-                    result = get_index_daily(symbol, limit=90)
-                    if "error" not in result:
-                        # 重新读取刚写入的数据
-                        sub_rows = self.db.execute(
-                            select(ranked)
-                            .where(ranked.c.symbol == symbol, ranked.c.rank <= 14)
-                            .order_by(ranked.c.trade_date)
-                        ).mappings().all()
-                        by_symbol[symbol] = list(sub_rows)
-                except Exception:
-                    pass
-
-        items: list[dict[str, Any]] = []
-        source_label = "TuShare 本地缓存"
+        """按交易日合并两份本地日线，页面刷新不触发外部取数或写库。"""
+        now = _now_shanghai()
+        # 收盘前最新完整日线应属于上一交易日。优先采用交易所日历。
+        end = now.date() if now.time() >= time(15) else now.date() - timedelta(days=1)
+        calendar = dict(self.db.execute(select(MarketTradingCalendar.cal_date, MarketTradingCalendar.is_open)
+            .where(MarketTradingCalendar.exchange == "SSE",
+                   MarketTradingCalendar.cal_date.between((end - timedelta(days=30)).strftime("%Y%m%d"),
+                                                          end.strftime("%Y%m%d")))).all())
+        while not calendar.get(end.strftime("%Y%m%d"), _configured_trading_day(end)):
+            end -= timedelta(days=1)
+        expected = end.strftime("%Y%m%d")
+        symbols = [symbol for symbol, _ in INDEX_SPECS]
+        histories = {symbol: {} for symbol in symbols}
+        # 相同交易日优先用指数专表，并排除未来日期与无收盘价记录。
+        for table, change in ((DailyBar, DailyBar.change_pct), (IndexDailyBar, IndexDailyBar.pct_chg)):
+            day = func.replace(table.trade_date, "-", "")
+            ranked = select(
+                table.symbol, day.label("day"), table.close, change.label("change_pct"),
+                table.source, table.created_at,
+                func.row_number().over(partition_by=table.symbol, order_by=(day.desc(), table.id.desc())).label("rn"),
+            ).where(table.symbol.in_(symbols), table.close.is_not(None),
+                    day <= expected).subquery()
+            for row in self.db.execute(select(ranked).where(ranked.c.rn <= 28).order_by(ranked.c.rn.desc())).mappings():
+                if len(row["day"]) == 8 and row["day"].isdigit():
+                    histories[row["symbol"]][row["day"]] = row
+        items = []
         for symbol, name in INDEX_SPECS:
-            bars = by_symbol[symbol]
-            latest = bars[-1] if bars else None
-            if latest and latest["source"] != "tushare-cache":
-                source_label = "TuShare 实时"
-            items.append(
-                {
-                    "symbol": symbol,
-                    "name": name,
-                    "price": float(latest["close"]) if latest and latest["close"] is not None else None,
-                    "change_pct": float(latest["change_pct"])
-                    if latest and latest["change_pct"] is not None
-                    else None,
-                    "trade_date": latest["trade_date"] if latest else None,
-                    "source": latest["source"] if latest else "tushare-cache",
-                    "updated_at": dt(latest["created_at"]) if latest else None,
-                    "sparkline": [float(bar["close"]) for bar in bars if bar["close"] is not None],
-                }
-            )
-        return {"source": source_label, "items": items}
+            history = histories[symbol]
+            days = sorted(history)[-14:]
+            latest = history[days[-1]] if days else None
+            state = "missing" if not latest else "stale" if days[-1] < expected else "current"
+            items.append({
+                "symbol": symbol, "name": name, "freshness": state,
+                "price": latest["close"] if latest else None,
+                "change_pct": latest["change_pct"] if latest else None,
+                "trade_date": days[-1] if latest else None,
+                "source": latest["source"] if latest else None,
+                "updated_at": self._db_time(latest["created_at"]) if latest else None,
+                "sparkline": [float(history[d]["close"]) for d in days],
+            })
+        return {"source": "指数日线", "expected_date": expected, "items": items}
 
     def _dashboard_runtime(self) -> dict[str, list[dict[str, Any]]]:
         base = select(JobRun, ScheduledJob.name, ScheduledJob.digital_human_code).outerjoin(
@@ -587,8 +583,8 @@ class SystemMixin:
                 "digital_human_code": digital_human_code,
                 "trigger_type": run.trigger_type,
                 "status": run.status,
-                "started_at": dt(run.started_at),
-                "finished_at": dt(run.finished_at),
+                "started_at": _local_iso(run.started_at),
+                "finished_at": _local_iso(run.finished_at),
                 "duration_ms": run.duration_ms,
                 "report_id": run.report_id,
                 "output_preview": run.output_preview,
@@ -630,18 +626,18 @@ class SystemMixin:
             for row, session_title in rows
         ]
 
-    def _dashboard_risk_events(self) -> list[dict[str, Any]]:
+    def _dashboard_risk_events(self, since: datetime, until: datetime) -> list[dict[str, Any]]:
         risk_rows = self.db.execute(
             select(RiskCheck, Instrument.name.label("symbol_name"))
             .outerjoin(Instrument, Instrument.symbol == RiskCheck.symbol)
-            .where(self._owner_clause(RiskCheck))
+            .where(self._owner_clause(RiskCheck), official_risk(), RiskCheck.created_at.between(since, until))
             .order_by(desc(RiskCheck.created_at))
-            .limit(6)
+            .limit(30)
         ).all()
         event_rows = self.db.execute(
             select(Event, Instrument.name.label("symbol_name"))
             .outerjoin(Instrument, Instrument.symbol == Event.symbol)
-            .where(self._visible_event_clause())
+            .where(self._visible_event_clause(official_only=True), Event.created_at.between(since, until))
             .order_by(desc(Event.created_at))
             .limit(6)
         ).all()
@@ -654,7 +650,7 @@ class SystemMixin:
                 "symbol_name": symbol_name,
                 "title": row.finding,
                 "summary": row.required_action,
-                "created_at": dt(row.created_at),
+                "created_at": self._db_time(row.created_at),
             }
             for row, symbol_name in risk_rows
         ]
@@ -667,11 +663,11 @@ class SystemMixin:
                 "symbol_name": symbol_name,
                 "title": row.title,
                 "summary": row.summary,
-                "created_at": dt(row.created_at),
+                "created_at": self._db_time(row.created_at),
             }
             for row, symbol_name in event_rows
         )
-        return sorted(items, key=lambda item: item.get("created_at") or "", reverse=True)[:6]
+        return sorted(items, key=lambda item: item.get("created_at") or "", reverse=True)
 
     def events(self, limit: int = 50) -> list[dict[str, Any]]:
         rows = self.db.execute(
@@ -700,7 +696,7 @@ class SystemMixin:
                 "source_table": item.source_table,
                 "source_id": item.source_id,
                 "content": item.content,
-                "created_at": dt(item.created_at),
+                "created_at": self._db_time(item.created_at),
             }
             for item in self.db.scalars(
                 select(EventEvidence).where(EventEvidence.event_id == event.id).order_by(desc(EventEvidence.created_at))
@@ -713,7 +709,7 @@ class SystemMixin:
                 "title": item.title,
                 "conclusion": item.conclusion,
                 "action_suggestion": item.action_suggestion,
-                "created_at": dt(item.created_at),
+                "created_at": self._db_time(item.created_at),
             }
             for item in self.db.scalars(
                 select(AgentReport)
@@ -747,6 +743,7 @@ class SystemMixin:
         return {
             "event_id": event.event_id,
             "level": event.level,
+            "is_sample": event.event_id.startswith("demo-") or event.source_type in ("demo", "sample"),
             "event_type": event.event_type,
             "symbol": event.symbol,
             "symbol_name": symbol_name,
@@ -755,6 +752,6 @@ class SystemMixin:
             "facts": parse_json(event.facts_json),
             "source_type": event.source_type,
             "status": event.status,
-            "created_at": dt(event.created_at),
-            "updated_at": dt(event.updated_at),
+            "created_at": self._db_time(event.created_at),
+            "updated_at": self._db_time(event.updated_at),
         }

@@ -24,6 +24,7 @@ CORE_BENCHMARK_INDICES: tuple[str, ...] = (
     "000300.SH",  # 沪深300（大盘蓝筹温度计）
     "000852.SH",  # 中证1000（中小盘温度计）
     "000001.SH",  # 上证指数
+    "399001.SZ",  # 深证成指（工作台三大指数）
     "399006.SZ",  # 创业板指
 )
 _INDEX_DAILY_FIELDS = "ts_code,trade_date,open,high,low,close,pre_close,pct_chg,vol,amount"

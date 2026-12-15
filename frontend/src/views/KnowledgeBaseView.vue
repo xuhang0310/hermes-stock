@@ -5,6 +5,11 @@ import type { KnowledgeStats, KnowledgeDocument, KnowledgeChunk, KnowledgeSearch
 import { beijingFromDb } from '../utils/datetime'
 
 const stats = ref<KnowledgeStats | null>(null)
+const statsError = ref('')
+const unfilteredCount = ref<number | null>(null)
+const allDocs = computed(() => unfilteredCount.value ?? stats.value?.documents ?? null)
+let documentsRequest = 0
+let statsRequest = 0
 const documents = ref<KnowledgeDocument[]>([])
 const total = ref(0)
 const page = ref(1)
@@ -59,7 +64,7 @@ const typeChips = computed(() => {
   const byType = stats.value?.by_type || {}
   const entries = Object.entries(byType).sort((a, b) => b[1] - a[1])
   return [
-    { key: '', label: '全部', count: stats.value?.documents ?? 0 },
+    { key: '', label: '全部', count: allDocs.value ?? (statsError.value ? '待核' : '统计中…') },
     ...entries.map(([key, count]) => ({ key, label: typeLabel(key), count }))
   ]
 })
@@ -71,14 +76,25 @@ const ingestPct = computed(() => {
 })
 
 async function loadStats() {
+  const request = ++statsRequest
   try {
-    stats.value = await api.knowledgeStats()
+    const result = await api.knowledgeStats()
+    if (request !== statsRequest) return false
+    stats.value = result
+    statsError.value = ''
+    return true
   } catch {
-    // 统计非阻塞
+    if (request === statsRequest) {
+      statsError.value = '统计暂不可用，仍可查看文档列表。'
+      stats.value = null
+    }
+    return false
   }
 }
 
 async function loadDocuments() {
+  const request = ++documentsRequest
+  const unfiltered = !filterDocType.value && !filterTrust.value && !keyword.value.trim()
   loading.value = true
   error.value = ''
   try {
@@ -89,12 +105,17 @@ async function loadDocuments() {
       page: page.value,
       page_size: pageSize.value
     })
+    if (request !== documentsRequest) return
+    unfilteredCount.value = unfiltered ? res.total : null
     documents.value = res.items
+    chunks.value = {}
     total.value = res.total
   } catch (err) {
+    if (request !== documentsRequest) return
+    documents.value = []
     error.value = err instanceof Error ? err.message : '加载失败'
   } finally {
-    loading.value = false
+    if (request === documentsRequest) loading.value = false
   }
 }
 
@@ -153,7 +174,7 @@ async function reindex(docId?: number) {
     let ticks = 0
     pollTimer = setInterval(async () => {
       ticks += 1
-      await loadStats()
+      if (!await loadStats()) return
       const ing = stats.value?.ingest
       if (ing?.running) {
         sawRunning = true
@@ -297,15 +318,17 @@ onUnmounted(() => {
     <header class="section-header">
       <div>
         <h2>知识库</h2>
-        <p>内部语料（新闻缓存 + 数字人报告）切块→嵌入→向量索引，数字人回答可语义引用。</p>
+        <p>全部和分类统计共享文档，包含未索引及已禁用文档，不含个人报告。页底显示当前筛选结果。时间均为北京时间。</p>
       </div>
       <button type="button" :disabled="reindexing" @click="reindex()">
         {{ reindexing ? '索引中…' : '重建索引' }}
       </button>
     </header>
 
+    <p v-if="statsError" role="alert">{{ statsError }} <button type="button" @click="loadStats">重试统计</button></p>
+    <p v-else-if="!stats" role="status">分类与索引统计加载中…</p>
     <div v-if="stats" class="kb-cards">
-      <div class="kb-card"><b>{{ stats.documents }}</b><span>文档</span></div>
+      <div class="kb-card"><b>{{ allDocs }}</b><span>文档</span></div>
       <div class="kb-card"><b>{{ stats.chunks }}</b><span>切块</span></div>
       <div class="kb-card gold" :class="{ 'vector-error': !stats.vector_healthy }" :title="stats.vector_error || undefined">
         <b>{{ stats.vector_pct }}%</b><span>向量 {{ stats.vector_count }}/{{ stats.searchable_chunks }} 块</span>
@@ -368,13 +391,13 @@ onUnmounted(() => {
           <option value="normal">外部</option>
           <option value="untrusted">未核实</option>
         </select>
-        <input v-model="keyword" placeholder="按标题搜索" @keyup.enter="page = 1; loadDocuments()" />
+        <input v-model="keyword" placeholder="标题或 #文档编号" @keyup.enter="page = 1; loadDocuments()" />
         <button type="button" :disabled="loading" @click="page = 1; loadDocuments()">
           {{ loading ? '加载中' : '查询' }}
         </button>
       </div>
 
-      <div v-if="!documents.length && !loading" class="kb-empty">暂无文档，点右上「重建索引」摄取内部语料。</div>
+      <div v-if="!documents.length && !loading && !error" class="kb-empty">暂无文档，点右上「重建索引」摄取内部语料。</div>
       <div v-else class="table-wrap">
         <table class="list-table kb-documents-table">
           <colgroup>
@@ -405,7 +428,7 @@ onUnmounted(() => {
                 <td>
                   <div class="cell-actions">
                     <button type="button" :disabled="loadingChunks === d.id" @click="loadChunks(d)">
-                      {{ chunks[d.id] ? '收起' : '切块' }}
+                      {{ chunks[d.id] ? '收起' : '溯源' }}
                     </button>
                     <button type="button" :disabled="reindexing" @click="reindex(d.id)">重灌</button>
                     <button v-if="d.status === 'indexed'" type="button" class="danger" @click="disableDoc(d)">禁用</button>
@@ -414,8 +437,13 @@ onUnmounted(() => {
               </tr>
               <tr v-if="chunks[d.id]">
                 <td colspan="8" class="kb-chunks-cell">
+                  <p>文档 #{{ d.id }} · {{ d.source }} · 原稿生成时间未提供 · 来源发布时间 {{ beijingFromDb(d.published_at) }} · 入库 {{ beijingFromDb(d.fetched_at) }}</p>
+                  <p>下方仅统计本人有记录的检索和明确引用。历史缺记录时无法判断是否使用过。</p>
+                  <p v-if="!chunks[d.id]?.length">暂无切块记录</p>
                   <div v-for="c in chunks[d.id]" :key="c.id" class="kb-chunk">
-                    <span>#{{ c.chunk_index }} · {{ c.token_count }}字 · 命中{{ c.hit_count }} · {{ c.status }}</span>
+                    <span>切块 #{{ c.id }} · 生成 {{ beijingFromDb(c.created_at) }} · {{ statusMeta(c.status).label }}</span>
+                    <p>{{ c.retrievals ? '检索 ' + c.retrievals + ' 次 · 最近 ' + beijingFromDb(c.last_retrieved_at) : '暂无检索记录' }}
+                      · {{ c.citations ? '引用 ' + c.citations + ' 次 · 最近 ' + beijingFromDb(c.last_cited_at) + ' · 回答 #' + c.last_message_id + ' · 运行 ' + c.last_run_id : '暂无明确引用记录' }}</p>
                     <p>{{ c.content }}</p>
                   </div>
                 </td>
@@ -427,7 +455,7 @@ onUnmounted(() => {
 
       <div class="kb-pager" v-if="documents.length">
         <button type="button" :disabled="page <= 1" @click="page--; loadDocuments()">上一页</button>
-        <span>第 {{ page }} 页 / 共 {{ Math.ceil(total / pageSize) || 1 }} 页（{{ total }} 条）</span>
+        <span>第 {{ page }} 页 / 共 {{ Math.ceil(total / pageSize) || 1 }} 页（筛选结果 {{ total }} 条）</span>
         <button type="button" :disabled="page * pageSize >= total" @click="page++; loadDocuments()">下一页</button>
       </div>
     </template>
@@ -457,7 +485,7 @@ onUnmounted(() => {
             <span class="kb-pill pill-gray">{{ typeLabel(h.doc_type) }}</span>
           </div>
           <div class="kb-hit-meta">
-            <span>{{ h.source }} · 片段 #{{ h.chunk_index }}</span>
+            <span>{{ h.source }} · {{ h.reference }} · 发布 {{ beijingFromDb(h.published_at) }} · 入库 {{ beijingFromDb(h.fetched_at) }}</span>
             <a v-if="h.source_url" :href="h.source_url" target="_blank" rel="noopener">原文 ↗</a>
           </div>
           <div class="kb-scores">
@@ -500,7 +528,7 @@ onUnmounted(() => {
 .pill-blue { color: #6ea8d8; background: rgba(110, 168, 216, 0.1); border: 1px solid rgba(110, 168, 216, 0.3); }
 .pill-red { color: #e06c6c; background: rgba(224, 108, 108, 0.1); border: 1px solid rgba(224, 108, 108, 0.32); }
 .pill-gray { color: var(--muted); background: rgba(168, 159, 138, 0.08); border: 1px solid rgba(168, 159, 138, 0.28); }
-.kb-chunks-cell { background: rgba(12, 12, 13, 0.35); padding: 8px 12px; }
+.kb-chunks-cell { white-space: normal; overflow-wrap: anywhere; background: rgba(12, 12, 13, 0.35); padding: 8px 12px; }
 .kb-chunk { font-size: 12px; margin: 2px 0; }
 .kb-chunk p { margin: 2px 0 6px; }
 .kb-pager { display: flex; align-items: center; gap: 12px; padding: 8px 0; font-size: 13px; color: var(--muted); }

@@ -22,13 +22,13 @@ from backend.app.plans.rules import SOURCE_LABELS
 from backend.app.plans.service import account_labels
 from backend.app.quant.research_panel import A_SHARE
 from backend.app.scorecard import rules
+from backend.app.scorecard.review import review_details, unique_model_samples
 
 logger = get_logger("scorecard")
 
 LOOKBACK_DAYS = 150  # 往回登记和补基准最多这么多天，更早的计划不追
 _SYMBOL_BATCH = 300
 _SHOWN_STATUSES = ("active", "superseded")  # 草稿没给客户看过，不算建议
-_RECENT_LIMIT = 60
 
 
 def _compact(day: str) -> str:
@@ -255,6 +255,7 @@ def summary(db: Session, owner_user_id: int, *, account_id: int | None = None, h
     labels[0] = "没有写账户"
     accounts = [{"account_id": key, "label": labels[key]} for key in sorted({row.account_id for row in mine})]
     outcomes = [row for row in mine if account_id is None or row.account_id == account_id]
+    evidence, periods = review_details(db, owner_user_id, outcomes, now or datetime.now())
     rows = [
         {
             "verdict": row.verdict,
@@ -262,13 +263,17 @@ def summary(db: Session, owner_user_id: int, *, account_id: int | None = None, h
             "excess": row.excess_return or 0.0,
             "group": rules.ACTION_GROUPS.get(row.action, row.action),
             "source": row.plan_source or "",
-            "followed": "已有成交登记" if row.followed else ("持有，无需成交" if row.action == "hold" else "回报待核"),
+            "followed": evidence[row.id]["receipt"],
+            "trigger": evidence[row.id]["trigger"],
+            "hold_reason": evidence[row.id]["hold_reason"],
+            "key": (row.advice_date, row.symbol),
             "model": rules.model_view(row.direction, row.model_rank),
             "size": "数字人改了股数" if row.size_changed else "按代码建议的股数",
             "account": str(row.account_id),
         }
         for row in outcomes
     ]
+    samples, duplicates, conflicts = unique_model_samples(rows)
     recent = [
         {
             "advice_date": row.advice_date,
@@ -280,7 +285,8 @@ def summary(db: Session, owner_user_id: int, *, account_id: int | None = None, h
             "action_label": rules.ACTION_GROUPS.get(row.action, row.action),
             "plan_source": SOURCE_LABELS.get(row.plan_source or "", "操作计划"),
             "trigger_price": row.trigger_price,
-            "followed": row.followed,
+            **evidence[row.id],
+            "followed": evidence[row.id]["executed_qty"] > 0,
             "model_view": rules.model_view(row.direction, row.model_rank),
             "due_date": row.due_date,
             "stock_return": row.stock_return,
@@ -288,7 +294,7 @@ def summary(db: Session, owner_user_id: int, *, account_id: int | None = None, h
             "excess_return": row.excess_return,
             "verdict": row.verdict,
         }
-        for row in outcomes[:_RECENT_LIMIT]
+        for row in outcomes
     ]
     return {
         "horizon": horizon,
@@ -306,7 +312,12 @@ def summary(db: Session, owner_user_id: int, *, account_id: int | None = None, h
         "by_action": _group(rows, lambda row: row["group"]),
         "by_source": _group(rows, lambda row: row["source"], SOURCE_LABELS),
         "by_followed": _group(rows, lambda row: row["followed"]),
-        "by_model": _group(rows, lambda row: row["model"], rules.MODEL_VIEW_LABELS),
+        "by_trigger": _group(rows, lambda row: row["trigger"]),
+        "by_hold_reason": _group([r for r in rows if r["hold_reason"]], lambda row: row["hold_reason"]),
+        "by_model": _group(samples, lambda row: row["model"], rules.MODEL_VIEW_LABELS),
+        "model_duplicates": duplicates,
+        "model_conflicts": conflicts,
+        "periods": periods,
         "by_size": _group(rows, lambda row: row["size"]),
         "recent": recent,
     }

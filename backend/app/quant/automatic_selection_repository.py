@@ -19,6 +19,7 @@ from backend.app.core.models import (
     AutomaticSelectionStrategy,
     AutomaticSelectionStrategyEvent,
 )
+from backend.app.data._helpers import db_timestamp
 from backend.app.quant.automatic_selection_evaluation import EVALUATION_HORIZONS
 from backend.app.quant.automatic_selection_scoring import (
     BUILTIN_STRATEGY_KEY,
@@ -1207,6 +1208,25 @@ def strategy_run_index(strategy_id: int, *, limit: int = 60) -> list[dict[str, A
     return index
 
 
+def latest_comparison_run(strategy_ids: list[int], *, completed: bool = False) -> dict[str, Any] | None:
+    """启动和完成顺序可能不同。按实际时刻取批次，不把补跑的目标交易日当成运行时间。"""
+    if not strategy_ids:
+        return None
+    run = AutomaticSelectionRun
+    with SessionLocal() as db:
+        query = select(run).where(run.strategy_id.in_(strategy_ids))
+        if completed:
+            query = query.where(run.status == "completed", _not_superseded_run()).order_by(run.finished_at.desc())
+        row = db.scalar(query.order_by(run.started_at.desc(), run.finished_at.desc(), run.created_at.desc(),
+                                       run.run_id.desc()).limit(1))
+        if not row:
+            return None
+        return {"strategy_id": row.strategy_id, "name": row.strategy_name, "version": row.strategy_version,
+                "trade_date": row.target_trade_date, "started_at": db_timestamp(row.started_at, mysql=True),
+                "finished_at": db_timestamp(row.finished_at, mysql=True),
+                "status": row.status, "run_id": row.run_id}
+
+
 def comparison_run_index(strategy_ids: list[int]) -> dict[int, dict[str, str]]:
     """横评目标日索引：只读未被修订替代的已完成运行，不受历史评估窗口截断。"""
     with SessionLocal() as db:
@@ -1296,6 +1316,7 @@ def track_record_rows(strategy_id: int, *, limit: int = 60) -> list[dict[str, An
                 "exit_trade_date": row.exit_trade_date,
                 "basket_return": row.basket_return,
                 "benchmark_return": row.benchmark_return,
+                "benchmark_count": row.benchmark_count,
                 "excess_return": row.excess_return,
                 "max_drawdown": row.max_drawdown,
                 "coverage_ratio": row.coverage_ratio,

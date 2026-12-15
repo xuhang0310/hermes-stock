@@ -89,6 +89,33 @@ class ComparisonTests(unittest.TestCase):
                               benchmark_return=0.01))
             db.commit()
 
+    def test_official_version_and_separate_benchmarks(self):
+        sid = self.add_strategy("forward-multifactor", s.DEFAULT_STRATEGY_CONFIG)
+        other = self.add_strategy("model-rank-30", s.MODEL_RANK_STRATEGY_CONFIG)
+        self.add_run(sid, "20261201", ["600001.SH"], .01)
+        self.add_run(other, "20261201", ["600001.SH"], .02)
+        with self.session() as db:
+            db.get(Strategy, sid).official_slot = 1
+            for ev in db.query(Evaluation):
+                ev.benchmark_count = 1905 if ev.run_id.startswith(f"{sid}-") else 4881
+            db.get(Run, f"{sid}-20261201").finished_at = datetime(2026, 12, 7)
+            db.commit()
+        data = p.strategy_comparison()
+        official = next(x for x in data["strategies"] if x["is_official"])
+        self.assertNotIn("挑战者", official["validation_label"])
+        self.assertEqual(official["version"], 1)
+        self.assertEqual(data["latest_run"]["strategy_id"], sid)
+        self.assertEqual(data["common_window"]["common_dates_count"], 1)
+        self.assertEqual({x["benchmark_min"] for x in data["common_window"]["standings"]}, {1905, 4881})
+        self.add_run(other, "20261103", [], status="failed", eval_status="pending")
+        with self.session() as db:
+            db.get(Run, f"{other}-20261103").started_at = datetime(2026, 12, 8)
+            db.commit()
+        retry = p.strategy_comparison()
+        self.assertEqual(retry["latest_run"]["status"], "failed")
+        self.assertEqual(retry["latest_completed_run"]["strategy_id"], sid)
+        self.assertEqual(retry["latest_completed_run"]["finished_at"], "2026-12-07T00:00:00+08:00")
+
     def test_empty_and_http_boundaries(self):
         response = self.client.get("/api/automatic-selection/comparison")
         self.assertEqual(response.status_code, 200)

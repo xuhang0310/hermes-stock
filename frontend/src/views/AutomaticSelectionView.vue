@@ -43,6 +43,18 @@ const activeTab = ref<TabKey>(
 const daily = ref<AutomaticSelectionDaily | null>(null)
 const track = ref<AutomaticSelectionTrackRecord | null>(null)
 const comparison = ref<AutomaticSelectionComparison | null>(null)
+const strategyRoles = computed(() => [
+  { label: '正式方案', item: comparison.value?.strategies.find(s => s.is_official) },
+  { label: '默认展示', item: comparison.value?.strategies.find(s => s.is_default_display) },
+])
+const runRoles = computed(() => [
+  { label: '最近运行', item: comparison.value?.latest_run, time: comparison.value?.latest_run?.started_at },
+  { label: '最近完成', item: comparison.value?.latest_completed_run, time: comparison.value?.latest_completed_run?.finished_at },
+])
+function runStatus(status: string) {
+  const labels: Record<string, string> = { completed: '已完成', failed: '失败', running: '运行中', blocked: '数据不完整', skipped: '跳过' }
+  return labels[status] || status
+}
 const comparisonRequestedDate = ref('')
 const loading = ref(true)
 const trackLoading = ref(false)
@@ -88,8 +100,7 @@ const strategyOptions = computed(() =>
 )
 const currentStrategyId = computed(() => strategyId.value ?? daily.value?.strategy?.id ?? null)
 function strategyLabel(item: AutomaticSelectionStrategy): string {
-  if (item.is_official) return `${item.name}（正式）`
-  return item.name
+  return `${item.name} v${item.version}${item.is_official ? '（正式）' : ''}`
 }
 
 const status = computed(() => daily.value?.status || null)
@@ -470,7 +481,7 @@ onBeforeUnmount(() => {
         </label>
         <div v-else-if="daily?.strategy" class="strategy-chip">
           <span>选股方案</span>
-          <strong>{{ daily.strategy.name }}</strong>
+          <strong>{{ daily.strategy.name }} v{{ daily.strategy.version }}</strong>
         </div>
       </div>
       <div class="auto-actions">
@@ -780,14 +791,35 @@ onBeforeUnmount(() => {
       </div>
       <div v-else-if="compareError" class="auto-notice auto-notice--danger" role="alert">{{ compareError }}</div>
       <template v-else-if="comparison && comparison.strategies.length">
+        <section class="ui-panel compare-sources" aria-label="方案与运行来源">
+          <div v-for="role in strategyRoles" :key="role.label">
+            <span>{{ role.label }}</span>
+            <template v-if="role.item">
+              <strong>{{ role.item.name }} v{{ role.item.version }}</strong>
+              <small>最近完成交易日 {{ fmtFullDate(role.item.latest_trade_date) }}</small>
+            </template>
+            <strong v-else>暂无</strong>
+          </div>
+          <div v-for="role in runRoles" :key="role.label">
+            <span>{{ role.label }} · {{ beijingFromDb(role.time) }}</span>
+            <template v-if="role.item">
+              <strong>{{ role.item.name }} v{{ role.item.version }}</strong>
+              <small>交易日 {{ fmtFullDate(role.item.trade_date) }} · {{ runStatus(role.item.status) }}</small>
+              <details><summary>运行编号</summary>{{ role.item.run_id }}</details>
+            </template>
+            <strong v-else>暂无</strong>
+          </div>
+        </section>
         <section class="ui-panel" aria-labelledby="compare-common-title">
           <header class="ui-panel-head">
             <div>
-              <h3 id="compare-common-title">同日公平对账（共同已到期 {{ comparison.common_window.horizon }} 日评估）</h3>
+              <h3 id="compare-common-title">同日样本对比（共同已到期 {{ comparison.common_window.horizon }} 日评估）</h3>
               <p>
                 各方案上线日期不同，这里只截取所有参与方案都有已到期 {{ comparison.common_window.horizon }} 日结果的同一批交易日（共
                 {{ fmtCount(comparison.common_window.common_dates_count) }} 期<template v-if="comparison.common_window.first_trade_date">，{{ fmtFullDate(comparison.common_window.first_trade_date) }} 至 {{ fmtFullDate(comparison.common_window.last_trade_date) }}</template>），消除行情阶段错位。
               </p>
+              <p>参与 {{ comparison.common_window.strategy_ids.length }} 套。各自以选出日合格股票池等权为基准，同日的股票池可能不同。
+                <strong v-if="comparison.common_window.common_dates_count === 1">仅 1 期共同样本，不能据此判断优劣。</strong></p>
             </div>
           </header>
           <template v-if="comparison.common_window.standings.length">
@@ -797,6 +829,7 @@ onBeforeUnmount(() => {
                   <tr>
                     <th>选股方案</th>
                     <th class="num">共同期数</th>
+                    <th class="num">基准池只数 / 平均涨跌</th>
                     <th class="num">跑赢期数（胜率）</th>
                     <th class="num">平均每期差距</th>
                     <th class="num">组合平均涨跌</th>
@@ -807,6 +840,7 @@ onBeforeUnmount(() => {
                   <tr v-for="row in comparison.common_window.standings" :key="row.strategy_id">
                     <td><strong>{{ row.name }}</strong></td>
                     <td class="num">{{ row.periods }}</td>
+                    <td class="num">{{ row.benchmark_min == null ? '待核' : row.benchmark_min === row.benchmark_max ? row.benchmark_min : row.benchmark_min + '–' + row.benchmark_max }} / {{ fmtPct(row.avg_benchmark_return) }}</td>
                     <td class="num">{{ row.wins }} / {{ row.periods }}（{{ fmtPct(row.win_rate, false, 0) }}）</td>
                     <td class="num"><strong :class="toneForReturn(row.avg_excess_return)">{{ fmtPct(row.avg_excess_return) }}</strong></td>
                     <td class="num" :class="toneForReturn(row.avg_basket_return)">{{ fmtPct(row.avg_basket_return) }}</td>
@@ -860,7 +894,7 @@ onBeforeUnmount(() => {
             <article v-for="item in comparison.strategies" :key="item.strategy_id" class="compare-card">
               <header class="compare-card-head">
                 <div>
-                  <h4>{{ item.name }}</h4>
+                  <h4>{{ item.name }} v{{ item.version }}</h4>
                   <div class="compare-badges">
                     <span class="ui-pill" :class="item.validation_status === 'validated' ? 'ui-pill--ok' : 'ui-pill--warning'">
                       {{ item.validation_label }}
@@ -1457,6 +1491,11 @@ onBeforeUnmount(() => {
 .track-table-wrap { max-height: 520px; }
 .track-table th.num,
 .track-table td.num,
+.compare-sources { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 16px; padding: 16px; }
+.compare-sources > div { display: grid; align-content: start; gap: 6px; overflow-wrap: anywhere; }
+.compare-sources span,.compare-sources small,.compare-sources details { color: var(--muted); font-size: 12px; }
+.compare-sources strong { font-size: 14px; color: var(--gold-2); }
+.compare-sources summary { cursor: pointer; }
 .compare-table th.num,
 .compare-table td.num { text-align: right; }
 .notes { margin: 0; padding-left: 20px; color: var(--muted); font-size: 12px; line-height: 1.7; }

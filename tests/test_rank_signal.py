@@ -337,17 +337,18 @@ class MigrationTests(unittest.TestCase):
 
     def test_an_old_database_is_upgraded(self) -> None:
         altered = self._run(_FakeConnection(set(), {("shadow_accounts", "uq_shadow_real_account")}))
-        self.assertEqual(len(altered), 10)
+        self.assertEqual(len(altered), 11)
         self.assertIn("ADD COLUMN turnover_rate_f", altered[0])
         self.assertIn("ADD COLUMN advised_quantity", altered[1])
         self.assertIn("ADD COLUMN size_note", altered[2])
-        self.assertIn("ADD COLUMN strategy", altered[3])
-        self.assertIn("DROP INDEX uq_shadow_real_account", altered[4])
-        self.assertIn("uq_shadow_account_strategy", altered[5])
-        self.assertIn("DELETE FROM advice_outcomes", altered[6])
-        self.assertIn("ADD COLUMN account_id", altered[7])
-        self.assertIn("uq_advice_outcome_account", altered[8])
-        self.assertIn("ix_advice_outcomes_owner_date", altered[9])
+        self.assertIn("ADD COLUMN hold_reason VARCHAR(24) NULL", altered[3])
+        self.assertIn("ADD COLUMN strategy", altered[4])
+        self.assertIn("DROP INDEX uq_shadow_real_account", altered[5])
+        self.assertIn("uq_shadow_account_strategy", altered[6])
+        self.assertIn("DELETE FROM advice_outcomes", altered[7])
+        self.assertIn("ADD COLUMN account_id", altered[8])
+        self.assertIn("uq_advice_outcome_account", altered[9])
+        self.assertIn("ix_advice_outcomes_owner_date", altered[10])
 
     def test_a_current_database_is_left_alone(self) -> None:
         columns = {
@@ -355,6 +356,7 @@ class MigrationTests(unittest.TestCase):
             ("shadow_accounts", "strategy"),
             ("trade_plan_items", "advised_quantity"),
             ("trade_plan_items", "size_note"),
+            ("trade_plan_items", "hold_reason"),
             ("advice_outcomes", "account_id"),
         }
         connection = _FakeConnection(columns, {("shadow_accounts", "uq_shadow_account_strategy")})

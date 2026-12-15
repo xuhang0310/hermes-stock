@@ -9,7 +9,7 @@ from sqlalchemy import desc, func, select, update
 
 from backend.app.data.broker_presets import broker_code_for_name, broker_name_for
 from backend.app.core.models import Position, PositionAccount, PositionHoldingSnapshot, SystemLog
-from backend.app.data._helpers import dt
+from backend.app.data._helpers import db_timestamp
 from backend.app.data.errors import PositionNotFoundError
 from backend.app.data.position_day import day_results
 
@@ -176,9 +176,9 @@ class PositionAccountMixin:
             "day_pnl": account.day_pnl,
             "day_pnl_estimated": getattr(account, "day_pnl_estimated", True),
             "holding_count": holding_count,
-            "fund_updated_at": dt(account.fund_updated_at),
+            "fund_updated_at": db_timestamp(account.fund_updated_at, mysql=True),
             "remark": account.remark,
-            "updated_at": dt(account.updated_at),
+            "updated_at": db_timestamp(account.updated_at, mysql=self.db.get_bind().dialect.name == "mysql"),
         }
 
     def list_position_accounts(self) -> list[dict[str, Any]]:
@@ -351,7 +351,7 @@ class PositionAccountMixin:
             "risk_note": snapshot.risk_note,
             "status": snapshot.status,
             "opened_at": None,
-            "updated_at": dt(snapshot.captured_at),
+            "updated_at": db_timestamp(snapshot.captured_at, mysql=self.db.get_bind().dialect.name == "mysql"),
             "as_of_date": snapshot.as_of_date,
             "source_type": snapshot.source_type,
             "confidence": snapshot.confidence,

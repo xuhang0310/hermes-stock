@@ -473,7 +473,8 @@ export type DashboardMarketItem = {
   price: number | null
   change_pct: number | null
   trade_date: string | null
-  source: string
+  source: string | null
+  freshness: 'current' | 'stale' | 'missing'
   updated_at: string | null
   sparkline: number[]
 }
@@ -541,6 +542,7 @@ export type DashboardPayload = {
   counts: {
     open_positions: number
     watchlist: number
+    watchlist_records: number
     l0_events: number
     reports: number
     high_risk_24h: number
@@ -548,17 +550,28 @@ export type DashboardPayload = {
     running_jobs: number
   }
   portfolio: PositionSummary & { day_pnl_pct: number | null }
+  plan_summary: {
+    plan_id: string | null
+    previous_id: string | null
+    active?: boolean
+    source?: string
+    changes: string[]
+    pending: string[]
+  }
   market: {
+    expected_date: string
     source: string
     items: DashboardMarketItem[]
   }
   risk_summary: {
+    checked: boolean
     high: number
     medium: number
     low: number
     since: string
   }
   risk_events: DashboardRiskEvent[]
+  risk_samples: { id: number; title: string; created_at: string | null }[]
   recent_events: EventItem[]
   positions: DashboardPosition[]
   reports: DashboardResearch[]
@@ -921,10 +934,20 @@ export type KnowledgeChunk = {
   token_count: number
   status: string
   hit_count: number
+  created_at: string | null
+  retrievals: number
+  citations: number
+  last_retrieved_at: string | null
+  last_cited_at: string | null
+  last_message_id: number | null
+  last_run_id: string | null
 }
 
 export type KnowledgeSearchHit = {
   chunk_id: number
+  reference: string
+  published_at: string | null
+  fetched_at: string | null
   chunk_index: number
   doc_id: number
   title: string
@@ -2338,6 +2361,7 @@ export type AutomaticSelectionComparisonPortfolioProfile = {
 export type AutomaticSelectionComparisonStrategy = {
   strategy_id: number
   strategy_key: string
+  version: number
   name: string
   lifecycle_state: AutomaticSelectionLifecycle
   is_official: boolean
@@ -2359,6 +2383,8 @@ export type AutomaticSelectionCommonStanding = {
   strategy_key: string
   name: string
   periods: number
+  benchmark_min: number | null
+  benchmark_max: number | null
   wins: number
   win_rate: number | null
   avg_basket_return: number | null
@@ -2379,8 +2405,21 @@ export type AutomaticSelectionOverlapPair = {
   shared_symbols: string[]
 }
 
+export type ComparisonRun = {
+  strategy_id: number
+  name: string
+  version: number
+  trade_date: string
+  started_at: string | null
+  finished_at: string | null
+  status: string
+  run_id: string
+}
+
 export type AutomaticSelectionComparison = {
   as_of_trade_date: string | null
+  latest_run: ComparisonRun | null
+  latest_completed_run: ComparisonRun | null
   disclaimer: string
   strategies: AutomaticSelectionComparisonStrategy[]
   common_window: {
@@ -2504,6 +2543,20 @@ export type ScorecardItem = {
   action_label: string
   plan_source: string
   trigger_price: number | null
+  plan_id: string | null
+  plan_item_id: number | null
+  comparisons: { label: string; end: string | null; sim_delta: number | null; actual_delta: number | null }[]
+  activated_at: string | null
+  condition: string
+  funding: string | null
+  valid_until: string | null
+  hold_reason: string | null
+  trigger: string
+  triggered_at: string | null
+  triggered_price: number | null
+  receipt: string
+  executed_qty: number
+  partial: boolean
   followed: boolean
   model_view: 'agree' | 'disagree' | 'neutral' | 'unknown'
   due_date: string | null
@@ -2530,6 +2583,20 @@ export type ScorecardSummary = {
   by_source: ScorecardGroup[]
   by_followed: ScorecardGroup[]
   by_model: ScorecardGroup[]
+  by_hold_reason: ScorecardGroup[]
+  by_trigger: ScorecardGroup[]
+  model_duplicates: number
+  model_conflicts: number
+  periods: {
+    label: string
+    end: string | null
+    total: number
+    sim_count: number
+    actual_count: number
+    sim_delta: number | null
+    actual_delta: number | null
+    partial: number
+  }[]
   by_size: ScorecardGroup[]
   recent: ScorecardItem[]
 }

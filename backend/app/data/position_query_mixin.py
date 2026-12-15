@@ -6,7 +6,7 @@ from typing import Any
 from sqlalchemy import and_, case, desc, func, select
 
 from backend.app.core.models import Instrument, Position, PositionAccount, PositionHoldingSnapshot
-from backend.app.data._helpers import dt
+from backend.app.data._helpers import db_timestamp
 from backend.app.data.position_day import day_results
 
 
@@ -90,8 +90,9 @@ class PositionQueryMixin:
                     "thesis": snapshot.thesis if snapshot and snapshot.thesis else item.thesis,
                     "risk_note": snapshot.risk_note if snapshot and snapshot.risk_note else item.risk_note,
                     "status": item.status,
-                    "opened_at": dt(item.opened_at),
-                    "updated_at": dt(snapshot.captured_at if snapshot else item.updated_at),
+                    "opened_at": db_timestamp(item.opened_at, mysql=True),
+                    "updated_at": db_timestamp(snapshot.captured_at if snapshot else item.updated_at,
+                                               mysql=self.db.get_bind().dialect.name == "mysql"),
                     "as_of_date": snapshot.as_of_date if snapshot else None,
                     "source_type": snapshot.source_type if snapshot else "manual",
                     "confidence": snapshot.confidence if snapshot else None,

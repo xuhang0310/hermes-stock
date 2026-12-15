@@ -658,6 +658,20 @@ def _finish_trade_plan(
         return ActivationResult(note="这份清单的计划没能生效，这次不会有到价提醒。")
 
 
+def _intraday_brief(answer: str) -> str:
+    """只摘取哨兵明确标注的变化和原因，不把格式不符误读成没有变化。"""
+    lines = []
+    for raw in answer.splitlines():
+        line = raw.replace("**", "").lstrip(" #>-*•").strip()
+        if re.match(r"^(变化|原因)[：:]\s*\S", line):
+            lines.append(line)
+    if not lines or not lines[0].startswith("变化"):
+        return "变化待核，请查看本次报告。"
+    if not any(line.startswith("原因") for line in lines) and not re.search("无新增变化|暂无变化|原因[：:]", lines[0]):
+        lines.append("原因待核")
+    return "\n".join(lines)
+
+
 def _run_agent_report(
     snap: dict,
     now: datetime,
@@ -668,12 +682,18 @@ def _run_agent_report(
         snap = {**snap, "trade_plan_source": plan_source}
     question = report_prompt(_render(snap["prompt_template"], now) or snap["name"])
     question = f"{question}\n\n执行约束：{_scheduled_execution_constraints(str(snap['job_key']), plan_source)}"
+    intraday = not plan_source and bool(re.search(r"盘中|短提醒|哨兵|sentinel|intraday",
+                                               f"{snap['name']} {snap['job_key']}", re.I))
+    if intraday:
+        question += ("\n只报与上次相比的新变化及原因，逐行以“变化：”和“原因：”开头，合计不超过180字。"
+                     "保留风险和待核条件，不重列原计划。确实无变化写“变化：无新增变化”，缺少对照写“变化：待核”并解释。")
     if plan_source:
         question += "\n定稿报告与版本由系统自动归档，不要自行写入或覆盖报告文件，仍须调用 save_trade_plan。"
-    if plan_source or "提醒" in snap["name"]:
+        question += "\n对 hold 条目，按原意填 hold_reason（主动看好、条件未到、资料不足），不能确定则填原因未登记。"
+    if plan_source or intraday or "提醒" in snap["name"]:
         question += ("\n成交核对规则优先于模板：触价不等于成交。无回报标待核，部分成交列实际数量。"
                      "依赖卖出款时，前笔全额成交和同账户现金可用必须分别核实，缺一项标条件待核。")
-    if snap.get("owner_user_id") and (plan_source in {"midday", "evening"} or "提醒" in snap["name"]):
+    if snap.get("owner_user_id") and (plan_source in {"midday", "evening"} or intraday or "提醒" in snap["name"]):
         with SessionLocal() as session:
             versions = plan_context(session, int(snap["owner_user_id"]), now.date().isoformat(),
                                     history=plan_source == "evening")
@@ -695,7 +715,9 @@ def _run_agent_report(
         raise RuntimeError(agent_error)
     if not answer:
         raise RuntimeError("模型未返回有效内容")
-    answer = _plain_report(snap, answer)
+    # 白话改稿会重排段落，哨兵需要保留“变化 / 原因”两行才能生成短卡。
+    if not intraday:
+        answer = _plain_report(snap, answer)
 
     report_id = f"rhythm-{job_run_id}"
     plan_meta: dict[str, Any] = {}
@@ -759,6 +781,10 @@ def _run_agent_report(
             report.content = answer
             report.model_name = model_name
         session.commit()
+        generated = report.created_at
+        if generated and session.get_bind().dialect.name != "mysql":
+            generated = generated + timedelta(hours=8)
+        generated_text = generated.strftime("%Y-%m-%d %H:%M:%S") if generated else "待核"
         _mark_events_merged(digest_event_ids)
         if snap["push_channel_key"]:
             trigger_label = "手动执行" if snap.get("trigger_type") == "manual" else "自动调度"
@@ -774,10 +800,10 @@ def _run_agent_report(
                     ("任务", snap["name"]),
                     ("数字人", digital_human_name),
                     ("触发方式", trigger_label),
-                    ("生成时间", now.strftime("%Y-%m-%d %H:%M:%S")),
+                    ("生成时间", generated_text),
                 ],
                 card_footer="SixRabbits Stock | 自动生成，仅供研究与复盘，不构成投资建议",
-                card_brief=True,
+                card_brief=_intraday_brief(answer) if intraday else True,
                 owner_user_id=snap.get("owner_user_id"),
                 share=ShareSpec(
                     source_type="agent_report",
@@ -785,7 +811,7 @@ def _run_agent_report(
                     owner_user_id=snap.get("owner_user_id"),
                     meta={
                         "digital_human": digital_human_name,
-                        "generated_at": now.strftime("%Y-%m-%d %H:%M:%S"),
+                        "generated_at": generated_text,
                         **plan_meta,
                     },
                 ),

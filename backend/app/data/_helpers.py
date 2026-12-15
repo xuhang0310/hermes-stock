@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -24,6 +25,15 @@ def parse_json(value: str | None) -> Any:
         return json.loads(value)
     except json.JSONDecodeError:
         return value
+
+
+def db_timestamp(value: datetime | None, *, mysql: bool) -> str | None:
+    """仅用于数据库 NOW() 字段。生产 MySQL 为北京墙钟，SQLite 默认是 UTC。"""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=CHINA_TZ if mysql else timezone.utc)
+    return value.isoformat()
 
 
 def dt(value: Any) -> str | None:

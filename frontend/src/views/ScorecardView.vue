@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { api } from '../api'
+import { beijingFromDb } from '../utils/datetime'
 import type { ScorecardGroup, ScorecardItem, ScorecardStats, ScorecardSummary, UserPayload } from '../types'
 
 const props = defineProps<{ user: UserPayload }>()
@@ -18,6 +19,8 @@ const canRefresh = computed(
   () => props.user.permissions.includes('all') || props.user.permissions.includes('schedule:manage')
 )
 const horizons = computed(() => summary.value?.horizons ?? [5, 10, 20])
+const visibleLimit = ref(60)
+watch(summary, () => { visibleLimit.value = 60 })
 const accounts = computed(() => summary.value?.accounts ?? [])
 const showAccounts = computed(() => accounts.value.length > 1)
 const overall = computed(() => summary.value?.overall ?? null)
@@ -30,8 +33,10 @@ const groups = computed(() => {
       : []),
     { title: '按建议类型', hint: '买、卖、继续拿着，哪一类更准', rows: data.by_action },
     { title: '按哪份计划', hint: '早盘、午盘、晚间计划各自的成绩', rows: data.by_source },
-    { title: '按模型看法', hint: '数字人的建议和量化模型一致或相反时，谁对得多', rows: data.by_model },
-    { title: '按成交登记分组', hint: '缺回报保留待核，部分成交也计入已有登记', rows: data.by_followed },
+    { title: '继续拿着的原因', hint: '按计划原文登记，历史缺项不推断', rows: data.by_hold_reason },
+    { title: '按模型看法', hint: `同日同股合并了 ${data.model_duplicates} 条重复建议，剔除 ${data.model_conflicts} 组冲突。比较建议方向`, rows: data.by_model },
+    { title: '按价格触发分组', hint: '按实际监测记录区分，单独比较方向', rows: data.by_trigger },
+    { title: '按成交登记分组', hint: '仅统计各组方向。部分登记计入已有登记，缺回报待核', rows: data.by_followed },
     { title: '按股数', hint: '数字人改了代码建议的股数时，建议本身准不准', rows: data.by_size },
   ].filter((group) => group.rows.length)
 })
@@ -43,16 +48,24 @@ const headline = computed(() => {
   if (!stats.total) {
     return data.pending
       ? `已经记下 ${data.pending} 条建议，都还没到 ${data.horizon} 个交易日，到期后这里会出结果。`
-      : '还没有记到建议。出过操作计划之后，每天收盘会自动登记。'
+      : data.no_data ? `有 ${data.no_data} 条建议缺行情，方向待核。` : '还没有记到建议。出过操作计划之后，每天收盘会自动登记。'
   }
   const rate = stats.right_rate === null ? '' : `，分出对错的里面对了 ${percent(stats.right_rate, 0)}`
-  const worth = stats.avg_edge === null ? '' : `，照做平均比全市场${stats.avg_edge >= 0 ? '多赚' : '少赚'} ${percent(Math.abs(stats.avg_edge), 1)}`
+  const worth = stats.avg_edge === null ? '' : `，方向平均超额 ${points(stats.avg_edge)}`
   const caveat = stats.enough ? '' : `。样本不到 ${data.min_samples} 条，现在的数字还不能下结论`
   return `${data.horizon} 个交易日后有结果的建议 ${stats.total} 条：对 ${stats.right}、错 ${stats.wrong}、差不多 ${stats.flat}${rate}${worth}${caveat}。`
 })
 
 function percent(value: number | null, digits = 1): string {
   return value === null ? '—' : `${(value * 100).toFixed(digits)}%`
+}
+
+function points(value: number | null) {
+  return signed(value).replace('%', ' 个百分点')
+}
+
+function money(value: number | null) {
+  return value == null ? '待核' : `${value > 0 ? '+' : ''}${value.toFixed(2)} 元`
 }
 
 function signed(value: number | null): string {
@@ -204,17 +217,17 @@ watch(
         <div>
           <span>有结果的建议</span>
           <strong>{{ overall.total }}</strong>
-          <small>还没到期 {{ summary.pending }} 条</small>
+          <small>还没到期 {{ summary.pending }}  条 · 缺行情 {{ summary.no_data }} 条</small>
         </div>
         <div>
-          <span>对的比例</span>
+          <span>方向正确率</span>
           <strong>{{ percent(overall.right_rate, 0) }}</strong>
-          <small>对 {{ overall.right }} / 错 {{ overall.wrong }}</small>
+          <small>对 {{ overall.right }} / 有明确结果 {{ overall.right + overall.wrong }}</small>
         </div>
         <div>
-          <span>照做平均多赚</span>
-          <strong :class="tone(overall.avg_edge)">{{ signed(overall.avg_edge) }}</strong>
-          <small>相对全市场平均</small>
+          <span>方向平均超额</span>
+          <strong :class="tone(overall.avg_edge)">{{ points(overall.avg_edge) }}</strong>
+          <small>含接近结果，共 {{ overall.total }} 条</small>
         </div>
         <div>
           <span>差不多</span>
@@ -223,8 +236,9 @@ watch(
         </div>
       </div>
       <p class="score-rule">
-        怎么算：从建议生效那天收盘起，过 {{ summary.horizon }} 个交易日，看这只股票比全市场平均多涨还是少涨。建议买或继续拿着的，跑赢算对；建议卖的，跑输算对。差距不到
-        {{ percent(summary.dead_band, 0) }} 算差不多。同一个账户同一天同一只股票只算一次，账户之间不合并。每一类不到 {{ summary.min_samples }} 条先不下结论。
+        从生效日收盘起算 {{ summary.horizon }} 个交易日。买入和持有取个股收益减全市场 A 股每日等权复合收益，卖出反向。
+        差距不到 {{ percent(summary.dead_band, 0) }} 记为接近。各组平均超额按该组有行情且到期的条数计算，含接近。正确率只算对和错。
+        同账户同日同股同方向保留最后生效版。方向统计不代表账户收益。每组不足 {{ summary.min_samples }} 条暂不下结论。
       </p>
     </section>
 
@@ -244,8 +258,9 @@ watch(
                 <th class="num">条数</th>
                 <th class="num">对</th>
                 <th class="num">错</th>
-                <th class="num">对的比例</th>
-                <th class="num">平均多赚</th>
+                <th class="num">接近</th>
+                <th class="num">正确率</th>
+                <th class="num">方向平均超额</th>
                 <th />
               </tr>
             </thead>
@@ -255,8 +270,9 @@ watch(
                 <td class="num">{{ row.total }}</td>
                 <td class="num">{{ row.right }}</td>
                 <td class="num">{{ row.wrong }}</td>
+                <td class="num">{{ row.flat }}</td>
                 <td class="num">{{ percent(row.right_rate, 0) }}</td>
-                <td class="num" :class="tone(row.avg_edge)">{{ signed(row.avg_edge) }}</td>
+                <td class="num" :class="tone(row.avg_edge)">{{ points(row.avg_edge) }}</td>
                 <td>
                   <span v-if="groupNote(row)" class="ui-pill ui-pill--muted">{{ groupNote(row) }}</span>
                 </td>
@@ -267,11 +283,27 @@ watch(
       </section>
     </div>
 
+    <section v-if="summary?.periods.length" class="ui-panel">
+      <header class="ui-panel-head"><h3>周月复盘 · 相对原持仓不动</h3></header>
+      <p class="score-rule">按建议生效周、月归组，持有无需交易，其他建议按期末收盘价计算变动股数的金额差。仅合计可核部分。
+        模拟假定触价时按观察价成交计划股数，扣影子账户费率。实际只计匹配的成交及登记费用。两列各自比较原持仓不动，不代表全账户收益。</p>
+      <div class="ui-table-wrap">
+        <table class="ui-table">
+          <thead><tr><th>建议期</th><th>期末</th><th>建议数</th><th>模拟差额</th><th>实际登记差额</th></tr></thead>
+          <tbody><tr v-for="p in summary.periods" :key="p.label">
+            <td>{{ p.label }}</td><td>{{ p.end || '待核' }}</td><td>{{ p.total }}</td>
+            <td>{{ money(p.sim_delta) }}<small class="score-code">可算 {{ p.sim_count }} · 待核 {{ p.total - p.sim_count }}</small></td>
+            <td>{{ money(p.actual_delta) }}<small class="score-code">可算 {{ p.actual_count }} · 待核 {{ p.total - p.actual_count }}<template v-if="p.partial"> · 其中 {{ p.partial }} 条仅登记部分，余量待核</template></small></td>
+          </tr></tbody>
+        </table>
+      </div>
+    </section>
+
     <section v-if="summary?.recent.length" class="ui-panel">
       <header class="ui-panel-head">
         <div>
           <h3>最近的建议</h3>
-          <p>最新的 {{ summary.recent.length }} 条，没到期的也在里面</p>
+          <p>共 {{ summary.recent.length }} 条，展开计划查看版本、触价和资金条件。时间为北京时间。</p>
         </div>
       </header>
       <div class="ui-table-wrap">
@@ -282,7 +314,7 @@ watch(
               <th v-if="showAccounts">账户</th>
               <th>股票</th>
               <th>建议</th>
-              <th>来自</th>
+              <th>生效版本与条件</th><th>触价记录</th>
               <th>模型</th>
               <th>成交回报</th>
               <th>到期日</th>
@@ -293,14 +325,22 @@ watch(
             </tr>
           </thead>
           <tbody>
-            <tr v-for="item in summary.recent" :key="`${item.advice_date}-${item.account_id}-${item.symbol}-${item.action}`">
+            <tr v-for="item in summary.recent.slice(0, visibleLimit)" :key="`${item.advice_date}-${item.account_id}-${item.symbol}-${item.action}`">
               <td class="num-left">{{ day(item.advice_date) }}</td>
               <td v-if="showAccounts">{{ item.account_label }}</td>
               <td>{{ item.name || item.symbol }}<small class="score-code">{{ item.symbol.slice(0, 6) }}</small></td>
-              <td>{{ item.action_label }}</td>
-              <td>{{ item.plan_source }}</td>
+              <td>{{ item.action_label }}<small v-if="item.hold_reason" class="score-code">{{ item.hold_reason }}</small></td>
+              <td><details><summary>{{ item.plan_source }} · {{ item.plan_item_id ? '#' + item.plan_item_id : '编号待核' }}</summary>
+                <div>{{ item.plan_id || '版本待核' }}</div>
+                <div>生效 {{ item.activated_at ? beijingFromDb(item.activated_at) : '待核' }}</div>
+                <div>{{ item.condition }} · 至 {{ item.valid_until || '待核' }}</div><div v-if="item.funding">{{ item.funding }}</div>
+                <div v-for="p in item.comparisons" :key="p.label">
+                  {{ p.label }} · 模拟 {{ money(p.sim_delta) }} · 登记 {{ money(p.actual_delta) }}
+                </div>
+              </details></td>
+              <td>{{ item.trigger }} {{ item.triggered_price ?? '' }}<small v-if="item.triggered_at" class="score-code">{{ beijingFromDb(item.triggered_at) }}</small></td>
               <td>{{ modelLabel(item.model_view) }}</td>
-              <td>{{ item.followed ? '已登记' : item.action === 'hold' ? '无需成交' : '待核' }}</td>
+              <td>{{ item.receipt }}<small v-if="item.executed_qty" class="score-code">{{ item.executed_qty }} 股{{ item.partial ? ' · 余量待核' : '' }}</small></td>
               <td class="num-left">{{ day(item.due_date) }}</td>
               <td class="num" :class="tone(item.stock_return)">{{ signed(item.stock_return) }}</td>
               <td class="num" :class="tone(item.market_return)">{{ signed(item.market_return) }}</td>
@@ -310,6 +350,7 @@ watch(
           </tbody>
         </table>
       </div>
+      <button v-if="summary.recent.length > visibleLimit" type="button" @click="visibleLimit += 60">显示更多建议</button>
     </section>
 
     <div v-if="loading && !summary" class="ui-panel ui-empty">
@@ -351,7 +392,14 @@ watch(
 .ui-kpi strong.pnl-up { color: var(--up); }
 .ui-kpi strong.pnl-down { color: var(--down); }
 
-.score-groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 12px; }
+.score-groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 562px), 1fr)); gap: 12px; }
+.score-groups .ui-panel { min-width: 0; }
+.score-groups .ui-table th,.score-groups .ui-table td { white-space: normal; overflow-wrap: anywhere; }
+.score-groups .ui-table th { padding-inline: 8px; }
+.score-groups .ui-table td { padding-inline: 8px; }
+.score-groups .ui-table td:last-child { min-width: 68px; }
+.ui-panel > .score-rule:not(.score-conclusion .score-rule) { padding: 10px 16px; }
+.ui-table summary { cursor: pointer; color: var(--gold-2); }
 .ui-table th.num, .ui-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
 .ui-table td.num-left { font-variant-numeric: tabular-nums; }
 .score-code { margin-left: 6px; color: var(--muted-2); font-size: 12px; font-variant-numeric: tabular-nums; }

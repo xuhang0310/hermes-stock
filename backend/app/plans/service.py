@@ -79,6 +79,10 @@ SAVE_TRADE_PLAN_SCHEMA = {
                                 "type": "string",
                                 "description": "买入要动用当天卖出款时必填，写明用哪笔卖出的钱。",
                             },
+                            "hold_reason": {
+                                "type": "string", "enum": ["主动看好", "条件未到", "资料不足", "原因未登记"],
+                                "description": "仅 hold 时按报告原意填写，不猜测。",
+                            },
                             "size_note": {
                                 "type": "string",
                                 "description": "股数和系统给的量化股数不一样时必填，写明为什么这样定。",
@@ -284,6 +288,9 @@ def _validate_items(
             "trigger_price": None,
             "quantity": None,
             "funding_note": (str(raw.get("funding_note") or "").strip() or None),
+            "hold_reason": raw.get("hold_reason") if action == "hold" and raw.get("hold_reason") in (
+                "主动看好", "条件未到", "资料不足", "原因未登记"
+            ) else None,
             "size_note": (str(raw.get("size_note") or "").strip() or None),
             "advised_quantity": None,
             "valid_until": valid_until,

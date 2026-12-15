@@ -649,6 +649,7 @@ def _execute_tool(
     if name == "search_knowledge":
         return search_knowledge(
             str(args.get("query") or ""),
+            user_id=int(request_payload["user_id"]), run_id=request_payload.get("run_id"),
             top_k=args.get("top_k"),
             symbol=str(args.get("symbol") or "") or None,
             doc_types=args.get("doc_types") if isinstance(args.get("doc_types"), list) else None,

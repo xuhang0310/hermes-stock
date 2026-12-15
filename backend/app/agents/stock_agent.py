@@ -42,6 +42,7 @@ from backend.app.agents.tool_approval import (
     wait_for_tool_approval,
 )
 from backend.app.ai.retrieval import retrieve_chunks
+from backend.app.ai.knowledge_trace import record_hits
 from backend.app.market.stock_tools import (
     _in_market_window,
     _sh_now,
@@ -260,7 +261,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "search_knowledge",
-            "description": "在知识库中执行混合检索（向量+关键词召回→RRF融合→重排精排），返回最相关的文档片段。可用 top_k 控制返回条数，用 symbol 限定关联标的，用 doc_types 限定文档类型（news/report/notice/research/upload），用 trust_levels 限定可信度。",
+            "description": "在知识库中执行混合检索（向量+关键词召回→RRF融合→重排精排），返回最相关的文档片段。引用时在结论后原样附上该片段的 reference 标记。可用 top_k 控制返回条数，用 symbol 限定关联标的，用 doc_types 限定文档类型（news/report/notice/research/upload），用 trust_levels 限定可信度。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -312,11 +313,13 @@ def _knowledge_system_prompt(memory_context: str = "") -> str:
 1. 核心工具是 search_knowledge —— 在已索引的文档切块中做混合检索（向量+关键词召回→RRF融合→重排精排），支持按标的(symbol)、文档类型(doc_types)、可信度(trust_levels)过滤。
 2. search_knowledge 返回的每条结果包含 doc_type（news/report/notice/research/upload）、title、source、content 和四路评分（vector/keyword/fused/rerank），要引用相关片段作答，标注来源。
 3. 必要时用 get_schema 了解实体关系（如 documents 与 document_chunks 的关联），再用 run_sql 做只读 SELECT 精确查询聚合统计或关联记录；个人数据表自动只返回当前用户的记录。
-4. 结论要说明出自哪份资料（文档标题和日期），自然写进句子或句末括号；不输出可信度等级、评分或切块编号；不得编造信息。
+4. 结论写明资料标题、发布日期，使用片段时在相应句末原样附上该片段的 reference 标记。不要输出评分或自行编造标记。
 5. 对于简单的招呼、闲聊或与知识库搜索无关的话题，简短友好地直接回应，不查数据、不调用工具。
 6. 最终回答使用中文 Markdown，按下面“回答怎么写”组织，引用准确。
 
-{ANSWER_STYLE_RULES}"""
+{ANSWER_STYLE_RULES}
+
+知识库引用例外：使用检索结果时保留原始 reference 作为可追溯标记，不要替换成数字脚注。"""
 
 
 def _system_prompt(extra_context: str | None = None, digital_human_code: str | None = None, memory_context: str = "") -> str:
@@ -465,6 +468,7 @@ def search_knowledge(
     symbol: str | None = None,
     doc_types: list[str] | None = None,
     trust_levels: list[str] | None = None,
+    *, user_id: int | None = None, run_id: str | None = None,
 ) -> dict:
     """搜索知识库，返回带四路分数的命中切块列表。"""
     if not query.strip():
@@ -479,6 +483,8 @@ def search_knowledge(
                 doc_types=doc_types,
                 trust_levels=trust_levels,
             )
+            if user_id:
+                record_hits(db, hits, user_id=user_id, run_id=run_id)
         except Exception as exc:
             return {"error": f"知识库检索失败: {str(exc)[:300]}"}
     return {"query": query, "hits": hits, "hit_count": len(hits)}
@@ -706,6 +712,7 @@ def run_agent_events(
     session_id: int | None = None,
     user_content: str | list[dict[str, Any]] | None = None,
     cancel_event: threading.Event | None = None,
+    run_id: str | None = None,
 ) -> Generator[dict, None, None]:
     stock_mode = chat_mode == "stock"
     knowledge_mode = chat_mode == "knowledge"
@@ -943,7 +950,8 @@ def run_agent_events(
                 trust_levels = args.get("trust_levels") if isinstance(args.get("trust_levels"), list) else None
                 display = f"搜索知识库: {query[:80]}"
                 yield {"type": "action", "tool": "search_knowledge", "display_name": "知识库检索", "content": display}
-                result = search_knowledge(query, top_k=top_k, symbol=symbol or None, doc_types=doc_types, trust_levels=trust_levels)
+                result = search_knowledge(query, top_k=top_k, symbol=symbol or None, doc_types=doc_types, trust_levels=trust_levels,
+                                          user_id=user_id, run_id=run_id)
                 yield {"type": "observation", "content": _knowledge_search_preview(result)}
             elif name == "run_sql":
                 sql = str(args.get("sql", ""))

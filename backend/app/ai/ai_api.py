@@ -20,7 +20,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Upl
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import and_, case, delete, desc, func, or_, select, text, update
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, load_only, selectinload
 
 from backend.app.core.api_keys import (
     TAVILY_POOL_PROVIDER,
@@ -57,6 +57,8 @@ from backend.app.ai.memory import retrieve_memories, schedule_memory_digestion
 from backend.app.ai.session_compact import load_and_compact_history
 from backend.app.ai.experience_store import retrieve_experiences
 from backend.app.ai.retrieval import retrieve_chunks
+from backend.app.ai.knowledge_trace import record_hits, trace_chunks
+from backend.app.data._helpers import db_timestamp
 from backend.app.ai.prompt_recommendations import (
     active_recommendations,
     dismiss_recommendation,
@@ -1403,18 +1405,19 @@ def knowledge_stats(
     db: Session = Depends(get_db),
     _context: AuthContext = Depends(require_permission("system:view")),
 ) -> dict:
-    total_docs = db.scalar(select(func.count()).select_from(Document)) or 0
-    total_chunks = db.scalar(select(func.count()).select_from(DocumentChunk)) or 0
-    searchable_chunks = db.scalar(
-        select(func.count()).select_from(DocumentChunk).where(DocumentChunk.status == "indexed")
-    ) or 0
-    indexed_docs = db.scalar(select(func.count(func.distinct(DocumentChunk.doc_id)))) or 0
+    by_type = {str(kind): int(count) for kind, count in db.execute(
+        select(Document.doc_type, func.count()).where(Document.doc_type != "report").group_by(Document.doc_type)
+    )}
+    total_docs = sum(by_type.values())
+    indexed = DocumentChunk.status == "indexed"
+    total_chunks, searchable_chunks, indexed_docs = db.execute(
+        select(func.count(), func.count(case((indexed, 1))),
+               func.count(func.distinct(case((indexed, DocumentChunk.doc_id)))))
+        .select_from(DocumentChunk)
+        .where(DocumentChunk.doc_id.not_in(select(Document.id).where(Document.doc_type == "report")))
+    ).one()
     vector_status = rag_ingest.vector_store_status()
     vector_count = int(vector_status["count"])
-    by_type = {
-        str(doc_type): int(count)
-        for doc_type, count in db.execute(select(Document.doc_type, func.count()).group_by(Document.doc_type))
-    }
     return {
         "documents": total_docs,
         "chunks": total_chunks,
@@ -1443,30 +1446,26 @@ def knowledge_documents(
     db: Session = Depends(get_db),
     _context: AuthContext = Depends(require_permission("system:view")),
 ) -> dict:
-    chunk_agg = (
-        select(
-            DocumentChunk.doc_id,
-            func.count().label("chunk_count"),
-            func.sum(case((DocumentChunk.status == "indexed", 1), else_=0)).label("indexed_chunks"),
-        )
-        .group_by(DocumentChunk.doc_id)
-        .subquery()
-    )
-    query = select(
-        Document,
-        func.coalesce(chunk_agg.c.chunk_count, 0),
-        func.coalesce(chunk_agg.c.indexed_chunks, 0),
-    ).outerjoin(chunk_agg, chunk_agg.c.doc_id == Document.id)
+    query = select(Document).where(Document.doc_type != "report")
     if doc_type:
         query = query.where(Document.doc_type == doc_type)
     if trust_level:
         query = query.where(Document.trust_level == trust_level)
-    if keyword and keyword.strip():
-        query = query.where(Document.title.like(f"%{keyword.strip()}%"))
-    total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
-    rows = db.execute(
-        query.order_by(desc(Document.id)).offset((page - 1) * page_size).limit(page_size)
-    ).all()
+    key = (keyword or "").strip()
+    if key.startswith("#") and key[1:].isdigit() and len(key) <= 11:
+        query = query.where(Document.id == int(key[1:]))
+    elif key:
+        query = query.where(Document.title.contains(key, autoescape=True))
+    total = db.scalar(select(func.count()).select_from(query.with_only_columns(Document.id).subquery())) or 0
+    docs = db.scalars(query.options(load_only(
+        Document.id, Document.title, Document.doc_type, Document.source, Document.source_url,
+        Document.trust_level, Document.published_at, Document.fetched_at,
+    )).order_by(desc(Document.id)).offset((page - 1) * page_size).limit(page_size)).all()
+    counts = {key: (count, indexed) for key, count, indexed in db.execute(
+        select(DocumentChunk.doc_id, func.count(), func.count(case((DocumentChunk.status == "indexed", 1))))
+        .where(DocumentChunk.doc_id.in_([doc.id for doc in docs])).group_by(DocumentChunk.doc_id))}
+    rows = [(doc, *counts.get(doc.id, (0, 0))) for doc in docs]
+    mysql = db.get_bind().dialect.name == "mysql"
     return {
         "total": total,
         "page": page,
@@ -1479,8 +1478,8 @@ def knowledge_documents(
                 "source": doc.source,
                 "source_url": doc.source_url,
                 "trust_level": doc.trust_level,
-                "published_at": doc.published_at.isoformat() if doc.published_at else None,
-                "fetched_at": doc.fetched_at.isoformat() if doc.fetched_at else None,
+                "published_at": db_timestamp(doc.published_at, mysql=True),
+                "fetched_at": db_timestamp(doc.fetched_at, mysql=mysql),
                 "chunk_count": int(count),
                 "indexed": bool(indexed_chunks),
                 # indexed=有可检索切块；disabled=有切块但全部被禁用；pending=尚未索引
@@ -1498,8 +1497,9 @@ def knowledge_document_chunks(
     _context: AuthContext = Depends(require_permission("system:view")),
 ) -> list[dict]:
     rows = db.scalars(
-        select(DocumentChunk).where(DocumentChunk.doc_id == doc_id).order_by(DocumentChunk.chunk_index)
+        select(DocumentChunk).join(Document).where(DocumentChunk.doc_id == doc_id, Document.doc_type != "report").order_by(DocumentChunk.chunk_index)
     ).all()
+    traces = trace_chunks(db, doc_id, _context.user.id, rows)
     return [
         {
             "id": chunk.id,
@@ -1507,7 +1507,9 @@ def knowledge_document_chunks(
             "content": chunk.content[:300] + ("…" if len(chunk.content) > 300 else ""),
             "token_count": chunk.token_count,
             "status": chunk.status,
-            "hit_count": chunk.hit_count,
+            "created_at": db_timestamp(chunk.created_at, mysql=db.get_bind().dialect.name == "mysql"),
+            "hit_count": traces[chunk.id]["retrievals"],
+            **traces[chunk.id],
         }
         for chunk in rows
     ]
@@ -1969,6 +1971,7 @@ def knowledge_search(
 ) -> dict:
     symbol = normalize_a_share_symbol(payload.symbol) if payload.symbol else None
     hits = retrieve_chunks(db, payload.query.strip(), top_k=payload.top_k or None, symbol=symbol)
+    record_hits(db, hits, user_id=_context.user.id)
     return {"query": payload.query.strip(), "hits": hits}
 
 

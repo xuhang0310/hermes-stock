@@ -49,6 +49,7 @@ async def run_legacy(
                 allow_code_execution=bool(request_payload.get("allow_code_execution")),
                 approval_policy=request_payload.get("approval_policy") or "ask",
                 session_id=int(request_payload["session_id"]),
+                run_id=request_payload.get("run_id"),
                 user_content=materialize_openai_content(request_payload),
                 cancel_event=cancel_event,
             ):

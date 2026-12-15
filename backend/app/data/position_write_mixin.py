@@ -18,7 +18,7 @@ from backend.app.core.models import (
     PositionTrade,
     SystemLog,
 )
-from backend.app.data._helpers import _account_eq, dt, exchange_from_symbol, normalize_a_share_symbol, number_or_none
+from backend.app.data._helpers import _account_eq, db_timestamp, dt, exchange_from_symbol, normalize_a_share_symbol, number_or_none
 from backend.app.data.position_day import BEIJING, execution_utc
 from backend.app.data.errors import PositionNotFoundError
 
@@ -660,7 +660,7 @@ class PositionWriteMixin:
                     "source_type": trade.source_type,
                     "created_by": trade.created_by,
                     "position_id": trade.position_id,
-                    "created_at": dt(trade.created_at),
+                    "created_at": db_timestamp(trade.created_at, mysql=self.db.get_bind().dialect.name == "mysql"),
                 }
             )
         return result

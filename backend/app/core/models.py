@@ -499,6 +499,19 @@ class DocumentChunk(Base):
     document: Mapped[Document] = relationship()
 
 
+class KnowledgeHit(Base):
+    """本人实际检索到的切块，仅保留标识，引用在查看时从终态消息核验。"""
+    __tablename__ = "knowledge_hits"
+    __table_args__ = (Index("ix_knowledge_hits_user_doc", "user_id", "doc_id", "chunk_id"),)
+
+    id: Mapped[int] = mapped_column(BIGINT_ID, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    doc_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    chunk_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    run_id: Mapped[str | None] = mapped_column(String(64))
+    retrieved_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)  # UTC
+
+
 class KnowledgeUpload(Base):
     """知识库上传批次（P2 上传解析用，P1 先建表不长逻辑）。"""
 
@@ -2295,6 +2308,7 @@ class TradePlanItem(Base):
     funding_note: Mapped[str | None] = mapped_column(Text)
     advised_quantity: Mapped[float | None] = mapped_column(Float)  # 代码建议：正数卖，负数可补，0 不动，空表示没有建议
     size_note: Mapped[str | None] = mapped_column(Text)  # 股数和建议不同的理由
+    hold_reason: Mapped[str | None] = mapped_column(String(24))
     valid_until: Mapped[str] = mapped_column(String(10), nullable=False)
     sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending")

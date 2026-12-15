@@ -18,6 +18,8 @@ from backend.app.ai import memory as _memory
 from backend.app.ai.query_rewrite import rewrite_and_expand
 from backend.app.ai.rag_ingest import get_store
 from backend.app.core.models import Document, DocumentChunk, DocumentSymbol
+from backend.app.ai.knowledge_trace import reference
+from backend.app.data._helpers import db_timestamp
 from backend.app.core.settings import settings
 
 _RRF_K = 60  # 与 memory._hybrid_search 相同
@@ -125,7 +127,7 @@ def retrieve_chunks(
     else:
         final = [(chunk, None) for chunk in fused[:top_k]]
 
-    return [_hit_out(chunk, rerank_score, vector_component, keyword_component, rrf_scores) for chunk, rerank_score in final]
+    return [_hit_out(chunk, rerank_score, vector_component, keyword_component, rrf_scores, mysql=db.get_bind().dialect.name == "mysql") for chunk, rerank_score in final]
 
 
 def _doc_filters(*, symbol: str | None, doc_types: list[str] | None, trust_levels: list[str] | None) -> list:
@@ -147,12 +149,16 @@ def _hit_out(
     vector_component: dict[int, float],
     keyword_component: dict[int, float],
     rrf_scores: dict[int, float],
+    *, mysql: bool = True,
 ) -> dict:
     doc = chunk.document
     return {
         "chunk_id": chunk.id,
         "chunk_index": chunk.chunk_index,
         "doc_id": chunk.doc_id,
+        "reference": reference(chunk.doc_id, chunk.id),
+        "published_at": db_timestamp(doc.published_at, mysql=True) if doc else None,
+        "fetched_at": db_timestamp(doc.fetched_at, mysql=mysql) if doc else None,
         "title": doc.title if doc else "",
         "source": doc.source if doc else "",
         "doc_type": doc.doc_type if doc else "",

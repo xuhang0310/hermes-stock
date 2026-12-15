@@ -442,12 +442,12 @@ class RenderTests(unittest.TestCase):
         body, _ = render_markdown(table)
         self.assertIn("甲", body)
 
-    def test_plain_tables_scroll_and_keep_alignment(self) -> None:
+    def test_plain_tables_have_mobile_labels_and_keep_alignment(self) -> None:
         for header in ("| 账户 | 持股 | 成本价 | 浮亏及亏幅 |", "| 账户 | 登记现金 | 本次预留 | 都成交后的现金 |"):
             with self.subTest(header=header):
                 body, _ = render_markdown(f"{header}\n| --- | --- | ---: | :---: |\n| 甲 | 乙 | 1 | 2 |\n")
                 self.assertIn('<div class="table-wrap"><table>', body)
-                self.assertNotIn("data-label", body)
+                self.assertIn('data-label="账户"', body)
                 self.assertIn('class="ar"', body)
                 self.assertIn('class="ac"', body)
                 self.assertNotIn("style=", body)
@@ -462,8 +462,14 @@ class RenderTests(unittest.TestCase):
 
     def test_plain_table_numbers_use_the_figure_font(self) -> None:
         body, _ = render_markdown("| 账户 | 现金 | 说明 |\n| --- | --- | --- |\n| 甲 | 1,234.50 | 没动 |\n")
-        self.assertIn('<td class="fig">1,234.50</td>', body)
-        self.assertIn("<td>没动</td>", body)
+        self.assertIn('data-label="现金"', body)
+        self.assertIn('class="fig"', body)
+        self.assertIn('>没动</td>', body)
+
+    def test_only_informational_notes_are_collapsed(self):
+        body, _ = render_markdown("结论。\n\n数据截至 12 月 15 日。\n\n注：单位为元。\n\n数据截至昨日，成交待核。")
+        self.assertEqual(body.count("<details"), 2)
+        self.assertIn("成交待核", body.split("</details>")[-1])
 
     def test_two_column_table_with_long_text_stays_a_table(self) -> None:
         long_cell = "两列放得下，不需要改成卡片，也不用横向滑动，保持表格的样子就可以了"

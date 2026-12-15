@@ -195,6 +195,58 @@ class ScorecardServiceTests(unittest.TestCase):
         self._run()
         self.assertAlmostEqual(self._outcomes(5)[0].model_rank, 0.1)
 
+    def test_model_counts_unique_days_and_reviews_separate_fills(self) -> None:
+        from backend.app.core.models import PositionTrade
+        self._plan("p1", DAYS[0])
+        with self.Session() as db:
+            bar = db.scalar(select(DailyBar).where(DailyBar.symbol == STOCK, DailyBar.trade_date == DAYS[0]))
+            bar.low, bar.high, bar.volume = 9.8, 10.1, 10000
+            trade = PositionTrade(owner_user_id=OWNER, account_id=ACCOUNT_A, symbol=STOCK, action="buy",
+                                  quantity=100, price=10, fees=2, executed_at=datetime(2026, 11, 2, 2))
+            db.add(trade)
+            db.commit()
+            receipt = f"[{trade.id}]"
+        self._item("p1", "buy", quantity=100, trigger_price=10, trigger_type="limit", executed_qty=100,
+                   trade_ids=receipt, triggered_price=9.95, triggered_at=datetime(2026, 11, 2, 2))
+        self._item("p1", "buy", account=ACCOUNT_B, quantity=100, trigger_price=10, trigger_type="limit")
+        self._run()
+        with self.Session() as db:
+            data = service.summary(db, OWNER, horizon=5, now=datetime(2026, 12, 2))
+            self.assertEqual(data["overall"]["total"], 2)
+            self.assertEqual(data["by_model"][0]["total"], 1)
+            self.assertEqual(data["model_duplicates"], 1)
+            self.assertEqual(len(data["by_trigger"]), 2)
+            self.assertEqual(data["recent"][0]["plan_id"], "p1")
+            self.assertIn("10", data["recent"][0]["condition"])
+            week, month = data["periods"]
+            self.assertEqual((week["end"], month["end"]), ("20261106", "20261130"))
+            self.assertEqual((week["actual_count"], week["sim_count"], week["total"]), (1, 1, 2))
+            self.assertAlmostEqual(week["actual_delta"], round(100 * (10 * .99**5 - 10) - 2, 2))
+            self.assertNotEqual(week["actual_delta"], week["sim_delta"])
+            filled = next(r for r in data["recent"] if r["account_id"] == ACCOUNT_A)
+            self.assertEqual(filled["comparisons"][0]["actual_delta"], week["actual_delta"])
+            self.assertEqual(filled["comparisons"][0]["sim_delta"], week["sim_delta"])
+            friday = db.scalar(select(MarketTradingCalendar).where(MarketTradingCalendar.cal_date == DAYS[4]))
+            db.delete(friday)
+            db.flush()
+            self.assertIsNone(service.summary(db, OWNER, horizon=5, now=datetime(2026, 12, 2))["periods"][0]["end"])
+            db.rollback()
+            db.get(PositionTrade, trade.id).fees = None
+            db.commit()
+            self.assertIsNone(service.summary(db, OWNER, horizon=5, now=datetime(2026, 12, 2))["periods"][0]["actual_delta"])
+
+    def test_hold_reasons_and_direction_conflicts_are_not_inferred(self) -> None:
+        self._plan("p1", DAYS[0])
+        self._item("p1", "hold")
+        self._item("p1", "hold", symbol=OTHERS[0], hold_reason="条件未到")
+        self._item("p1", "sell", account=ACCOUNT_B)
+        self._run()
+        with self.Session() as db:
+            data = service.summary(db, OWNER, horizon=5, now=datetime(2026, 12, 2))
+        self.assertEqual({g["label"] for g in data["by_hold_reason"]}, {"条件未到", "原因未登记"})
+        self.assertEqual(data["model_conflicts"], 1)
+        self.assertEqual(sum(g["total"] for g in data["by_model"]), 1)
+
     def test_the_summary_is_per_user_and_groups_the_results(self) -> None:
         self._plan("p1", DAYS[0])
         self._item("p1", "sell", size_note="客户要求多卖")

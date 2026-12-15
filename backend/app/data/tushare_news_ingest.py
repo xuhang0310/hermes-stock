@@ -111,9 +111,9 @@ def _to_document_fields(api: str, row: dict, src: str, now: datetime) -> dict | 
         source_url = str(row.get("url") or "").strip() or None
 
     if api == "cctv_news":
-        published_at = _parse_date(row.get("date")) or now
+        published_at = _parse_date(row.get("date"))
     else:
-        published_at = _parse_dt(row.get("datetime")) or now
+        published_at = _parse_dt(row.get("datetime"))
 
     return {
         "title": title,

@@ -51,6 +51,43 @@ const pendingApprovals = computed(() =>
 )
 const latestApproval = computed(() => pendingApprovals.value[0] || null)
 const latestRiskRows = computed(() => props.dashboard.risk_events.filter((item) => item.kind === 'risk').slice(0, 2))
+const plan = computed(() => props.dashboard.plan_summary)
+const delays = computed(() => props.dashboard.market.items
+  .filter(i => i.freshness !== 'current')
+  .map(i => i.name + (i.trade_date ? ' · 已过期 ' + i.trade_date : ' · 暂无日线')))
+const riskNote = computed(() => !props.dashboard.risk_summary.checked ? '近24小时无正式检查记录'
+  : props.dashboard.risk_summary.high ? '已有高风险记录' : '已检查，未发现高风险')
+const expanded = ref(new Set<string>())
+function toggleStock(symbol: string) {
+  if (expanded.value.has(symbol)) expanded.value.delete(symbol)
+  else expanded.value.add(symbol)
+}
+function accountLabel(p: DashboardPosition) {
+  return p.account_name || p.broker_name || (p.account_id ? '账户' + p.account_id : '账户待核')
+}
+const stocks = computed(() => {
+  const groups = new Map<string, DashboardPosition[]>()
+  for (const p of props.dashboard.positions) {
+    if (!groups.has(p.symbol)) groups.set(p.symbol, [])
+    groups.get(p.symbol)!.push(p)
+  }
+  const rank = { high: 3, medium: 2, low: 1 }
+  return [...groups.values()].map(rows => {
+    const head = rows[0]
+    const worst = rows.reduce((a,b) => rank[a.risk_state.level] >= rank[b.risk_state.level] ? a : b)
+    function total(field: 'market_value' | 'position_pct' | 'day_pnl') {
+      return rows.every(p => p[field] != null) ? rows.reduce((s,p) => s + p[field]!, 0) : null
+    }
+    const group = rows.length > 1
+    const position = group ? {
+      ...head, market_value: total('market_value'), position_pct: total('position_pct'),
+      day_pnl: total('day_pnl'), day_pnl_pct: null, day_pnl_estimated: rows.some(p => p.day_pnl_estimated),
+      latest_price: rows.every(p => p.latest_price === head.latest_price) ? head.latest_price : null,
+      stop_distance_pct: null, risk_state: worst.risk_state
+    } : head
+    return { position, rows, group }
+  }).sort((a, b) => (b.position.market_value || 0) - (a.position.market_value || 0))
+})
 const hasModal = computed(
   () => approvalOpen.value || riskOpen.value || Boolean(selectedReport.value) || Boolean(selectedRun.value)
 )
@@ -298,6 +335,36 @@ function closeRunDetail() {
       </div>
     </section>
 
+    <section class="wb-panel wb-today" aria-label="今日概览">
+      <header class="wb-panel-header">
+        <h2>今日概览</h2>
+        <span>{{ plan?.source }} {{ plan?.plan_id || '暂无日内计划' }}{{ plan?.active === false ? '（已失效）' : '' }} · 页面数据生成 {{ shortTime(dashboard.generated_at) }} 北京时间</span>
+      </header>
+      <div class="wb-today-grid">
+        <details>
+          <summary>计划变化 · {{ plan?.changes.length ?? 0 }}</summary>
+          <small v-if="plan?.previous_id">对比 {{ plan.previous_id }}</small>
+          <p v-for="line in plan?.changes" :key="line">{{ line }}</p>
+          <p v-if="!plan?.changes.length">{{ plan?.previous_id ? '与上一版一致' : '暂无可对比版本' }}</p>
+        </details>
+        <details>
+          <summary>待核 · {{ plan?.pending.length ?? 0 }}</summary>
+          <p v-for="(line, i) in plan?.pending" :key="i">{{ line }}</p>
+          <p v-if="!plan?.pending.length">暂无待核计划条目</p>
+        </details>
+        <details>
+          <summary :class="{ negative: delays.length }">过期或缺失 · {{ delays.length }}</summary>
+          <p v-for="line in delays" :key="line">{{ line }}</p>
+          <p>指数应有日线 {{ dashboard.market.expected_date }} · {{ riskNote }}</p>
+        </details>
+      </div>
+      <div class="wb-preview" v-if="plan?.changes.length || plan?.pending.length || delays.length">
+        <p v-if="plan?.changes.length">变化 · {{ plan.changes[0] }}</p>
+        <p v-if="plan?.pending.length">待核 · {{ plan.pending[0] }}</p>
+        <p v-if="delays.length">{{ delays.join(' / ') }}</p>
+      </div>
+    </section>
+
     <section class="wb-metric-grid" aria-label="账户概览">
       <article>
         <span>总资产</span>
@@ -316,18 +383,18 @@ function closeRunDetail() {
       </article>
       <article>
         <span>持仓</span>
-        <strong>{{ dashboard.counts.open_positions }}</strong>
-        <small>当前开放持仓</small>
+        <strong>{{ stocks.length }} 只</strong>
+        <small>{{ dashboard.positions.length }} 条分户持仓</small>
       </article>
       <article>
         <span>自选</span>
-        <strong>{{ dashboard.counts.watchlist }}</strong>
-        <small>活跃观察标的</small>
+        <strong>{{ dashboard.counts.watchlist }} 只</strong>
+        <small>{{ dashboard.counts.watchlist_records }} 条分组记录</small>
       </article>
       <article class="risk-metric">
         <span>近24小时高风险</span>
-        <strong>{{ dashboard.counts.high_risk_24h }}</strong>
-        <small>{{ dashboard.risk_summary.medium }} 条中风险</small>
+        <strong>{{ dashboard.risk_summary.checked ? dashboard.counts.high_risk_24h : '未检查' }}</strong>
+        <small>{{ riskNote }}</small>
       </article>
     </section>
 
@@ -337,13 +404,14 @@ function closeRunDetail() {
           <section class="wb-panel wb-market-panel">
             <header class="wb-panel-header">
               <h2>市场快照</h2>
-              <span>{{ dashboard.market.source }} · {{ shortTime(dashboard.data_freshness.market) }}</span>
+              <span>{{ dashboard.market.source }} · {{ '应有 ' + dashboard.market.expected_date }}</span>
             </header>
             <div class="wb-market-list">
               <article v-for="item in dashboard.market.items" :key="item.symbol">
                 <div>
                   <strong>{{ item.name }}</strong>
-                  <small>{{ item.symbol }}</small>
+                  <small :class="{ negative: item.freshness !== 'current' }">{{ item.trade_date || '缺行情' }} {{ item.freshness === 'stale' ? '已过期' : '' }}</small>
+                  <small v-if="item.updated_at">入库 {{ shortTime(item.updated_at) }}</small>
                 </div>
                 <b>{{ formatNumber(item.price) }}</b>
                 <svg v-if="item.sparkline.length > 1" viewBox="0 0 120 32" preserveAspectRatio="none" aria-hidden="true">
@@ -396,21 +464,26 @@ function closeRunDetail() {
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="position in dashboard.positions" :key="`${position.account_id || 0}-${position.symbol}`">
-                  <td :title="position.broker_name ? `${position.broker_name}${position.account_name ? ' · ' + position.account_name : ''}` : undefined">
+                <template v-for="{ position, rows, group } in stocks" :key="position.symbol">
+                <tr>
+                  <td data-label="持仓 / 账户" :title="position.broker_name ? `${position.broker_name}${position.account_name ? ' · ' + position.account_name : ''}` : undefined">
                     <strong>{{ position.name || position.symbol }}</strong>
                     <small>{{ position.symbol }}</small>
+                    <button v-if="group" class="wb-expand" type="button" :aria-expanded="expanded.has(position.symbol)" @click="toggleStock(position.symbol)">
+                      {{ expanded.has(position.symbol) ? '收起' : '展开' }} {{ rows.length }} 户 · {{ rows.map(accountLabel).join(' / ') }}
+                    </button>
+                    <small v-else>{{ accountLabel(position) }}</small>
                   </td>
-                  <td>{{ formatNumber(position.latest_price) }}</td>
-                  <td>
+                  <td data-label="最新价">{{ formatNumber(position.latest_price) }}</td>
+                  <td data-label="今日盈亏">
                     <strong :class="valueTone(position.day_pnl)">{{ formatSignedCurrency(position.day_pnl) }}</strong>
-                    <small :class="valueTone(position.day_pnl_pct)">{{ position.day_pnl_estimated ? '估算 · ' : '' }}{{ formatPercent(position.day_pnl_pct) }}</small>
+                    <small :class="valueTone(position.day_pnl_pct)">{{ position.day_pnl_estimated ? '估算 · ' : '' }}{{ group ? '合计' : formatPercent(position.day_pnl_pct) }}</small>
                   </td>
-                  <td>{{ formatPercent(position.position_pct, false) }}</td>
-                  <td :class="position.stop_distance_pct !== null && position.stop_distance_pct <= 2 ? 'negative' : ''">
-                    {{ formatPercent(position.stop_distance_pct, false) }}
+                  <td data-label="仓位 / 市值">{{ formatPercent(position.position_pct, false) }}<small>{{ formatCurrency(position.market_value) }}</small></td>
+                  <td data-label="止损距离" :class="position.stop_distance_pct !== null && position.stop_distance_pct <= 2 ? 'negative' : ''">
+                    {{ group ? '分户查看' : formatPercent(position.stop_distance_pct, false) }}
                   </td>
-                  <td>
+                  <td data-label="最新研究">
                     <button
                       v-if="position.latest_research"
                       class="wb-research-link"
@@ -421,16 +494,29 @@ function closeRunDetail() {
                     </button>
                     <span v-else class="muted">暂无报告</span>
                   </td>
-                  <td :title="position.risk_state.reason">
+                  <td data-label="风险" :title="position.risk_state.reason">
                     <span class="wb-risk-badge" :class="position.risk_state.level">{{ position.risk_state.label }}</span>
                   </td>
-                  <td>
+                  <td data-label="操作">
                     <div class="wb-row-actions">
-                      <button type="button" title="查看持仓图表" @click="emit('openChart', position)">详情</button>
+                      <button v-if="!group" type="button" title="查看持仓图表" @click="emit('openChart', position)">详情</button>
                       <button type="button" title="带入该股票进入问股" @click="emit('askStock', position.symbol)">问Agent</button>
                     </div>
                   </td>
                 </tr>
+                <template v-if="group && expanded.has(position.symbol)">
+                  <tr v-for="p in rows" :key="p.id" class="wb-child">
+                    <td data-label="持仓 / 账户">{{ accountLabel(p) }}<small>{{ p.quantity }} 股</small></td>
+                    <td data-label="最新价">{{ formatNumber(p.latest_price) }}<small>成本 {{ formatNumber(p.cost_price) }}</small></td>
+                    <td data-label="今日盈亏" :class="valueTone(p.day_pnl)">{{ formatSignedCurrency(p.day_pnl) }}{{ p.day_pnl_estimated ? '（估算）' : '' }}</td>
+                    <td data-label="仓位 / 市值">{{ formatPercent(p.position_pct, false) }}<small>{{ formatCurrency(p.market_value) }}</small></td>
+                    <td data-label="止损距离">{{ formatPercent(p.stop_distance_pct, false) }}</td>
+                    <td data-label="最新研究">{{ p.latest_research ? actionLabel(p.latest_research.action_suggestion) : '暂无报告' }}</td>
+                    <td data-label="风险"><span class="wb-risk-badge" :class="p.risk_state.level">{{ p.risk_state.label }}</span><small>{{ p.risk_state.reason }}</small></td>
+                    <td data-label="操作"><div class="wb-row-actions"><button type="button" @click="emit('openChart', p)">详情</button></div></td>
+                  </tr>
+                </template>
+                </template>
                 <tr v-if="!dashboard.positions.length">
                   <td colspan="8" class="wb-table-empty">暂无持仓，使用上方“录入持仓”开始建立台账。</td>
                 </tr>
@@ -452,7 +538,7 @@ function closeRunDetail() {
                 <small>{{ report.symbol_name || report.symbol || '市场综述' }}</small>
               </span>
               <em>{{ report.conclusion || report.title }}</em>
-              <time>{{ shortTime(report.created_at) }}</time>
+              <time>生成 {{ shortTime(report.created_at) }}</time>
               <b>查看报告</b>
             </button>
           </div>
@@ -518,11 +604,11 @@ function closeRunDetail() {
         <section class="wb-panel wb-risk-summary-panel">
           <header class="wb-panel-header">
             <h2>风险检查</h2>
-            <span>近24小时 <b class="negative">高风险 {{ dashboard.risk_summary.high }}</b> · 中风险 {{ dashboard.risk_summary.medium }}</span>
+            <span v-if="dashboard.risk_summary.checked">近24小时 <b class="negative">高风险 {{ dashboard.risk_summary.high }}</b> · 中风险 {{ dashboard.risk_summary.medium }}</span><span v-else>近24小时未检查</span>
           </header>
           <div v-if="latestRiskRows.length" class="wb-side-risk-list">
             <button v-for="item in latestRiskRows" :key="item.id" type="button" @click="riskOpen = true">
-              <i :class="item.level">{{ item.level === 'high' ? '高' : '中' }}</i>
+              <i :class="item.level">{{ item.level === 'high' ? '高' : item.level === 'medium' ? '中' : '低' }}</i>
               <span>{{ item.symbol_name || item.symbol || '全市场' }}：{{ item.title }}</span>
               <time>{{ shortTime(item.created_at) }}</time>
             </button>
@@ -572,7 +658,7 @@ function closeRunDetail() {
     <div v-if="riskOpen" class="wb-modal-backdrop" @click.self="riskOpen = false">
       <section class="wb-modal" role="dialog" aria-modal="true" aria-label="风险与事件">
         <header>
-          <div><span>RISK & EVENTS</span><h2>风险与事件</h2><p>风险检查与事件记录只读展示，不混入审批流程。</p></div>
+          <div><span>RISK & EVENTS</span><h2>风险与事件</h2><p>近24小时正式记录 · {{ riskNote }}</p></div>
           <button type="button" title="关闭" @click="riskOpen = false">×</button>
         </header>
         <div class="wb-modal-body wb-risk-modal-list">
@@ -586,6 +672,10 @@ function closeRunDetail() {
             <time>{{ beijingFromDb(item.created_at) }}</time>
           </article>
           <div v-if="!dashboard.risk_events.length" class="wb-panel-empty">暂无风险或事件记录</div>
+          <details v-if="dashboard.risk_samples?.length">
+            <summary>历史样例 · 不计入正式检查</summary>
+            <p v-for="sample in dashboard.risk_samples" :key="sample.id">{{ sample.title }} · {{ beijingFromDb(sample.created_at) }}</p>
+          </details>
         </div>
       </section>
     </div>
@@ -593,7 +683,7 @@ function closeRunDetail() {
     <div v-if="selectedReport" class="wb-modal-backdrop" @click.self="selectedReport = null">
       <section class="wb-modal" role="dialog" aria-modal="true" aria-label="研究报告">
         <header>
-          <div><span>AGENT REPORT</span><h2>{{ selectedReport.title }}</h2><p>{{ selectedReport.display_name || selectedReport.agent_name }} · {{ beijingFromDb(selectedReport.created_at) }}</p></div>
+          <div><span>AGENT REPORT</span><h2>{{ selectedReport.title }}</h2><p>{{ selectedReport.display_name || selectedReport.agent_name }} · 生成 {{ beijingFromDb(selectedReport.created_at) }}</p></div>
           <button type="button" title="关闭" @click="selectedReport = null">×</button>
         </header>
         <div class="wb-modal-body wb-report-detail">
@@ -626,3 +716,32 @@ function closeRunDetail() {
     </div>
   </div>
 </template>
+
+<style scoped>
+.wb-today-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; padding:10px 14px; font-size:13px; }
+.wb-today { overflow-wrap:anywhere; }
+.wb-today summary,.wb-expand { color:#e9c675; cursor:pointer; }
+.wb-today p,.wb-today small { font-size:12px; color:#c0bbb0; margin:5px 0; }
+.wb-preview { padding:0 14px 6px; }
+.wb-expand { border:0; background:none; font-size:12px; padding:2px 0; text-align:left; }
+.wb-metric-grid article { grid-template-columns:minmax(0,1fr); grid-template-rows:auto auto auto; row-gap:4px; }
+.wb-metric-grid article > strong,.wb-position-table td { white-space:normal; overflow:visible; overflow-wrap:anywhere; }
+.wb-metric-grid article > small { text-align:left; }
+.wb-position-table td > small { display:block; margin:3px 0; font-size:11px; color:#aaa79f; }
+.wb-position-table tr.wb-child td { background:rgba(219,183,94,.06); }
+.wb-position-table tr.wb-child td:first-child { padding-left:16px; }
+.wb-market-list { max-height:none; }
+.wb-market-list article small { white-space:normal; }
+@media (max-width: 760px) {
+  .wb-today-grid { grid-template-columns:minmax(0,1fr); gap:8px; }
+  .wb-metric-grid article > strong { font-size:clamp(13px,3.8vw,17px); font-variant-numeric:tabular-nums; }
+  .wb-position-table,.wb-position-table tbody { display:block; min-width:0; width:100%; }
+  .wb-position-table thead { display:none; }
+  .wb-position-table tr { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); padding:8px; gap:4px; border-bottom:1px solid var(--wb-soft-line); }
+  .wb-position-table tr td { display:block; width:auto; height:auto; min-width:0; padding:5px; border:0; font-size:13px; text-align:left; }
+  .wb-position-table tr td::before { content:attr(data-label); color:#aca89e; font-size:11px; display:block; margin-bottom:4px; }
+  .wb-position-table tr td:first-child { grid-column:1; grid-row:1; }
+  .wb-position-table tr td:nth-child(7) { grid-column:2; grid-row:1; text-align:right; }
+  .wb-position-table .wb-row-actions { flex-wrap:wrap; justify-content:flex-start; }
+}
+</style>

@@ -154,6 +154,12 @@ class DefaultJobOwnershipMigrationTests(unittest.TestCase):
 
 
 class FeishuCardTests(unittest.TestCase):
+    def test_intraday_brief_only_sends_changes_and_reasons(self):
+        from backend.app.scheduler.rhythm_scheduler import _intraday_brief
+        self.assertEqual(_intraday_brief("**变化：**甲已触价\n原因：行情更新，回报待核\n\n附录\n旧清单"),
+                         "变化：甲已触价\n原因：行情更新，回报待核")
+        self.assertIn("待核", _intraday_brief("没有可信对比"))
+
     def test_signature_matches_feishu_java_example_algorithm(self) -> None:
         self.assertEqual(
             _gen_sign("demo", 1599360473),

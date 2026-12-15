@@ -564,7 +564,7 @@ def _decorate_table(tokens: list[Token], start: int) -> int:
     """决定一张表怎么显示，返回表格结束的位置。
 
     计划表变成账本行（名称、动作、放大的计划价），没持仓也不操作的行去掉，全去掉了连表一起去掉；
-    三列以上的长文字表变成标题加分行；其他表格保持表格，放不下时横向滑动。
+    三列以上的长文字表变成标题加分行；其他表格保持表格，窄屏按列名分行。
     """
     close = next(index for index in range(start, len(tokens)) if tokens[index].type == "table_close")
     headers = [
@@ -608,6 +608,9 @@ def _decorate_table(tokens: list[Token], start: int) -> int:
                 _decorate_lines_row(row, headers)
             else:
                 _decorate_plain_row(row)
+                for col, (cell, _) in row.items():
+                    if col < len(headers):
+                        cell.attrSet("data-label", headers[col])
     if body_rows and len(dropped) == body_rows:
         del tokens[start : close + 1]
         return start - 1
@@ -697,7 +700,7 @@ def _is_fine_print(inline: Token) -> bool:
     text = _inline_text(inline)
     children = _without_empty_text(inline.children or [])
     limit = _FINE_PRINT_MAX_CHARS if _is_whole_bold(children) else _FINE_PRINT_PLAIN_MAX_CHARS
-    return len(text) <= limit and bool(_DATA_NOTE.search(text) or _DISCLAIMER.search(text))
+    return len(text) <= limit and bool(re.match(r"^(注释?|说明)[：:]", text) or _DATA_NOTE.search(text) or _DISCLAIMER.search(text))
 
 
 def _split_stock_item(children: list[Token]) -> tuple[_StockHead, list[Token]] | None:
@@ -968,6 +971,13 @@ def render_markdown(source: str) -> tuple[str, list[tuple[str, str]]]:
         url_schemes=_ALLOWED_URL_SCHEMES,
         link_rel="noopener noreferrer nofollow",
     )
+    def fold_note(match: re.Match) -> str:
+        note = match.group(0)
+        if _DISCLAIMER.search(note) or re.search(r"待核|缺失|失败|过期|风险|止损|未确认|异常|可用现金", note):
+            return note
+        return '<details class="report-note"><summary>数据与注释</summary>' + note + '</details>'
+
+    cleaned = re.sub(r'<p class="fine">.*?</p>', fold_note, cleaned, flags=re.S)
     return _wrap_tables(cleaned), sections
 
 
@@ -1035,6 +1045,15 @@ th:first-child,td:first-child{position:sticky;left:0;max-width:9em;padding-left:
 td.fig{color:var(--text);font-size:14px;white-space:nowrap}
 .ar{text-align:right}
 .ac{text-align:center}
+.report-note summary{color:var(--gold);font-size:13px;cursor:pointer;padding:6px 0}
+@media(max-width:540px){
+.table-wrap table,.table-wrap tbody,.table-wrap tr{display:block;width:100%}
+.table-wrap thead{display:none}
+.table-wrap tr{padding:8px 0;border-bottom:1px solid var(--line)}
+.table-wrap td{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:8px;
+position:static;min-width:0;max-width:none;padding:4px 0;border:0;white-space:normal;text-align:right;overflow-wrap:anywhere}
+.table-wrap td::before{content:attr(data-label);font-size:12px;color:var(--muted);text-align:left}
+}
 .ledger{margin:0 0 8px}
 .plan,.lines,.plan tbody,.lines tbody{display:block;width:100%}
 .plan thead,.lines thead{display:none}

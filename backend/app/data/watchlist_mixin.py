@@ -15,7 +15,7 @@ from backend.app.core.models import (
     WatchlistGroup,
     WatchlistItem,
 )
-from backend.app.data._helpers import dt, normalize_a_share_symbol
+from backend.app.data._helpers import db_timestamp, normalize_a_share_symbol
 
 
 class WatchlistMixin:
@@ -75,8 +75,8 @@ class WatchlistMixin:
                 "group_name": group_name,
                 "reason": item.reason,
                 "status": item.status,
-                "added_at": dt(item.added_at),
-                "updated_at": dt(item.updated_at),
+                "added_at": db_timestamp(item.added_at, mysql=self.db.get_bind().dialect.name == "mysql"),
+                "updated_at": db_timestamp(item.updated_at, mysql=self.db.get_bind().dialect.name == "mysql"),
                 "current_price": price.price if price else None,
                 "current_pct_chg": price.pct_chg if price else None,
                 "current_change": current_change,
@@ -84,7 +84,7 @@ class WatchlistMixin:
                 "total_mv": total_mv,
                 "total_mv_yi": round(float(total_mv) / 10_000, 4) if total_mv is not None else None,
                 "market_trade_date": (price.trade_date if price else None) or (basic.trade_date if basic else None),
-                "market_fetched_at": dt(price.fetched_at) if price else None,
+                "market_fetched_at": db_timestamp(price.fetched_at, mysql=True) if price else None,
                 "market_source": "+".join(
                     source
                     for source in (
@@ -169,8 +169,8 @@ class WatchlistMixin:
             "group_name": normalized_group,
             "reason": reason,
             "status": item.status,
-            "added_at": dt(item.added_at),
-            "updated_at": dt(item.updated_at),
+            "added_at": db_timestamp(item.added_at, mysql=self.db.get_bind().dialect.name == "mysql"),
+            "updated_at": db_timestamp(item.updated_at, mysql=self.db.get_bind().dialect.name == "mysql"),
         }
 
     def remove_watchlist_item(

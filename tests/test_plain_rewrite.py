@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -195,7 +195,9 @@ class ScheduledReportRewriteTests(unittest.TestCase):
         self.assertEqual(push.call_args.args[3], EDITED)
         share = push.call_args.kwargs["share"]
         self.assertEqual((share.source_type, share.source_ref), ("agent_report", "rhythm-run-1"))
-        self.assertEqual(share.meta["generated_at"], "2026-10-27 12:30:00")
+        generated = (report.created_at + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S")
+        self.assertEqual(share.meta["generated_at"], generated)
+        self.assertIn(("生成时间", generated), push.call_args.kwargs["card_metadata"])
         self.assertEqual(logs[0][:2], ("INFO", "定时报告已改成白话"))
         self.assertIn("由系统自动推送飞书，你不用自己推送", question)
         self.assertIn("不要在报告里逐条复述", question)

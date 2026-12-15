@@ -2,6 +2,12 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+### 2026-12-15 工作台、复盘和来源核对
+
+- 接口按写入来源标时区。MySQL 的 NOW() 和交易所当地时间是北京时间，实际成交、计划激活和触价记录用 UTC。不要整库平移时间。工作台按交易日显示指数日线，风险统计只计最近 24 小时的正式记录。
+- 计划变更及飞书报告见 `docs/quant-order-plan.md`。方向成绩、触发记录、模拟和成交登记各有独立口径，见 `docs/advice-scorecard.md`。可空字段 `trade_plan_items.hold_reason` 由启动升级添加。
+- 方案身份、版本、比较基准见 `docs/automatic-selection.md`。共享知识文档过滤个人报告。新表 `knowledge_hits` 记录本人检索标识，引用核验规则见 `docs/rag-p1-implementation.md`。不要把检索命中直接算成引用。
+
 ### 2026-12-15 计划交接、回报与当日盈亏
 
 - 调度器通过 `plans/reports.py` 交接生效版本并按用户归档。报告生成后仍可能出现 `warning`，空方案不能覆盖已生效计划。详见 `docs/quant-order-plan.md`。
