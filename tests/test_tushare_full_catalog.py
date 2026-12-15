@@ -76,6 +76,62 @@ OFFICIAL_20261121_APIS = frozenset({
 
 
 class TushareFullCatalogAndSdkTests(unittest.TestCase):
+    def test_december_endpoints_are_discoverable_and_queryable(self) -> None:
+        from backend.app.market.digital_human_tools import execute_digital_human_tool
+        from backend.app.market.tushare_api import tushare_catalog_list
+
+        cases = [
+            ("margin_mkt_d", 539, "两融及转融通", "market", {"trade_date": "20261116"}),
+            ("margin_mkt_m", 540, "两融及转融通", "market", {"start_month": "202601", "end_month": "202611"}),
+            ("margin_coll", 541, "两融及转融通", "stock", {"trade_date": "20261116", "limit": 20, "offset": 20}),
+            ("opt_undl", 542, "期权数据", "options", {"exchange": "SSE", "opt_status": "L"}),
+            ("aichain_ind", 550, "海外AI产业链", "industry", {"ind_name": "OpenAI"}),
+            ("aichain_data", 551, "海外AI产业链", "industry", {"ts_code": "arr.openai", "start_date": "20260101"}),
+        ]
+        registry = SkillRegistry()
+        registry.discover()
+        with patch("backend.app.skills.registry.skill_registry", registry), \
+                patch.object(stock_tools, "_tushare_request", return_value={"rows": [{"x": 1}]}) as request, \
+                patch.object(stock_tools, "_tushare_audit"):
+            for name, doc_id, category, scope, params in cases:
+                with self.subTest(name=name):
+                    listing = tushare_catalog_list(category=category, scope=scope)
+                    entries = [row for row in listing["items"] if row["api_name"] == name]
+                    self.assertEqual([row["doc_id"] for row in entries], [doc_id])
+                    catalog = stock_tools.execute_stock_tool("list_tushare_apis", {"category": category, "scope": scope})
+                    entry = next(row for row in catalog["items"] if row["api_name"] == name)
+                    self.assertTrue(set(params).issubset(entry["params"]))
+                    result = execute_digital_human_tool("stock-pm", "tushare_query", {"api_name": name, "params": params})
+                    self.assertEqual(result["source"], "tushare." + name)
+                    self.assertEqual(result["rows"], [{"x": 1}])
+                    request.assert_called_with(name, params, entries[0]["default_fields"])
+        self.assertNotIn("mrg_guar_stk", TUSHARE_API_SET)
+
+    def test_ai_series_keeps_forecast_flag_when_requesting_values(self) -> None:
+        params = {"ts_code": "arr.openai", "end_date": "20261130"}
+
+        def fetch(name, arguments, fields):
+            self.assertEqual(name, "aichain_data")
+            self.assertEqual(arguments, params)
+            self.assertEqual(fields.split(",").count("is_fcst"), 1)
+            self.assertIn("ind_value", fields.split(","))
+            return {"rows": [{"is_fcst": "1", "ind_value": 2}, {"is_fcst": "0", "ind_value": 1}]}
+
+        with patch.object(stock_tools, "_tushare_request", side_effect=fetch), patch.object(stock_tools, "_tushare_audit"):
+            for fields in (None, "obs_date,ind_value", "obs_date,ind_value,is_fcst"):
+                result = stock_tools.tushare_query("aichain_data", params, fields, limit=1)
+                self.assertTrue(result["truncated"])
+                self.assertEqual(result["rows"][0]["is_fcst"], "1")
+
+    def test_new_data_routes_preserve_custom_fields_and_errors(self) -> None:
+        params = {"ts_code": "000001.SZ", "trade_date": "20261116"}
+        with patch.object(stock_tools, "_tushare_request", return_value={"error": "服务暂不可用"}) as request, \
+                patch.object(stock_tools, "_tushare_audit"):
+            result = stock_tools.tushare_query("margin_coll", params, "ts_code,guar_ratio")
+            request.assert_called_once_with("margin_coll", params, "ts_code,guar_ratio")
+            self.assertEqual(result["error"], "服务暂不可用")
+            self.assertNotIn("rows", result)
+
     def test_all_281_official_apis_are_registered_without_duplicates(self) -> None:
         self.assertEqual(len(OFFICIAL_20261121_APIS), 281)
         self.assertEqual(len(TUSHARE_CATALOG), len(TUSHARE_API_SET))

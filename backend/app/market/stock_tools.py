@@ -399,14 +399,14 @@ STOCK_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "tushare_query",
-            "description": "通用 TuShare 接口透传：调用聚焦 A 股核心的任一已收录接口（约 150 个，覆盖股票/行情/财务/参考/特色/两融/资金流/打板/指数/宏观/语料/ETF/可转债）。先 list_tushare_apis 查可用接口与参数，再调用本工具。返回行数内部截断到 300 行并标记 truncated。若某接口有专用语义工具（见目录 semantic_tool 字段），优先用专用工具。",
+            "description": "调用已收录的 TuShare 接口。用 list_tushare_apis 查参数，优先使用目录内的专用工具。海外 AI 产业链先查 aichain_ind 再查 aichain_data，区分预测和实绩。两融市场日度、月度、担保券分别用 margin_mkt_d、margin_mkt_m、margin_coll。期权品种用 opt_undl。单次最多展示 300 行。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "api_name": {"type": "string", "description": "TuShare 接口标识，如 top_list / margin / share_float / index_daily / cn_cpi。必须是 list_tushare_apis 返回的值。"},
                     "params": {"type": "object", "description": "接口参数对象，如 {\"ts_code\":\"600519.SH\",\"trade_date\":\"20260711\"}。仅支持标量值。"},
-                    "fields": {"type": "string", "description": "返回字段，逗号分隔，如 \"trade_date,close,pct_chg\"。留空返回全部字段。"},
-                    "limit": {"type": "integer", "description": "最大返回行数，默认 300，上限 500（内部硬截断 300）。"},
+                    "fields": {"type": "string", "description": "返回字段，逗号分隔，如 trade_date,close,pct_chg。留空使用默认字段。"},
+                    "limit": {"type": "integer", "description": "展示行数，默认和上限均为 300。支持分页的接口在 params 中传 limit、offset。"},
                 },
                 "required": ["api_name"],
             },
@@ -420,8 +420,8 @@ STOCK_TOOL_SCHEMAS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "category": {"type": "string", "description": "分类，如 基础数据/行情数据/财务数据/参考数据/特色数据/两融及转融通/资金流向数据/打板专题数据/指数专题/国内宏观/国际宏观/大模型语料/ETF专题/可转债。留空返回分类索引。"},
-                    "scope": {"type": "string", "description": "可选语义过滤：stock/market/finance/macro/news/etf/cb。"},
+                    "category": {"type": "string", "description": "分类，如 基础数据/行情数据/财务数据/参考数据/特色数据/两融及转融通/资金流向数据/打板专题数据/指数专题/国内宏观/国际宏观/大模型语料/海外AI产业链/期权数据/ETF专题/可转债。留空返回分类索引。"},
+                    "scope": {"type": "string", "description": "可选语义过滤，使用分类索引返回的 scopes 值，如 stock/market/industry/options。"},
                 },
                 "required": [],
             },
@@ -2667,7 +2667,7 @@ def tushare_query(
 ) -> dict:
     """通用 TuShare 接口透传：白名单（TUSHARE_API_SET）+ 字段名校验 + 行数截断 + 审计。
 
-    2026-11-21 全量 281 个接口均已收录（其中 pro_bar 自动路由至官方 SDK 桥接层）；未收录接口直接拒绝。
+    pro_bar 自动路由至官方 SDK 桥接层。未收录接口直接拒绝。
     """
     api_name = (api_name or "").strip()
     if api_name not in TUSHARE_API_SET:
@@ -2701,6 +2701,9 @@ def tushare_query(
             if not _TUSHARE_FIELD_RE.fullmatch(name):
                 return {"error": f"字段名非法: {name}"}
             field_list.append(name)
+    # 上游默认省略预测标记。即便提问只选了数值，也要能区分实绩与预测。
+    if api_name == "aichain_data" and "ind_value" in field_list and "is_fcst" not in field_list:
+        field_list.append("is_fcst")
     field_str = ",".join(field_list) if field_list else str(entry.get("default_fields") or "")
 
     try:
@@ -2748,7 +2751,7 @@ def tushare_query(
 def list_tushare_apis(category: str | None = None, scope: str | None = None) -> dict:
     """列出 TuShare 接口目录：无参返回分类索引；指定 category 返回该分类精简条目。
 
-    三层分类避免一次返回全量（~289 条）被 OBSERVATION_CHAR_LIMIT 7000 截成碎片。
+    三层分类避免一次返回全量被 OBSERVATION_CHAR_LIMIT 7000 截成碎片。
     semantic_tool 字段运行时按 skill_registry 已注册工具过滤，避免标注未实现工具。
     """
     try:

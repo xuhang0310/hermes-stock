@@ -33,7 +33,7 @@ COMMON_TOOL_NAMES = [
     "search_stock_news",
     # 最新价：每个数字人回答个股问题前必查（stock_latest_prices 缓存表，开盘刷新/收盘走缓存）
     "get_latest_price",
-    # TuShare 全量数据（179 个 A 股接口）：先 list_tushare_apis 查目录，再 tushare_query 透传调用；
+    # TuShare 数据先 list_tushare_apis 查目录，再 tushare_query 透传调用。
     # 两个工具即达全目录，语义封装工具留给问股模式，避免撑爆数字人提示词
     "list_tushare_apis",
     "tushare_query",

@@ -1,4 +1,4 @@
-"""技能：TuShare 数据 —— 通用透传（覆盖 2026-11-21 全量 281 接口）+ 目录查询 + 47 个语义封装（含 SDK pro_bar 综合复权行情）。
+"""TuShare 数据技能，提供目录查询、通用透传和语义封装（含 SDK pro_bar 综合复权行情）。
 
 Phase 2：registry 接管分发；prompt_instructions 补齐。
 """
@@ -70,8 +70,8 @@ def _pick(*names: str) -> list[dict]:
 SKILL = {
     "name": "tushare_data",
     "display_name": "TuShare 数据",
-    "description": "TuShare 通用透传（全量 281 接口）+ 接口目录 + 47 个语义封装（SDK pro_bar 复权综合行情/交易日历/停复牌/涨跌停/龙虎榜/游资/两融/解禁/大宗/十大股东/增减持/增发/回购/质押/三大表/业绩预告快报/分红/主营/披露/指数/申万/VIX/人民币汇率/中美宏观/券商预测/公告/技术因子等）",
-    "version": "1.3.0",
+    "description": "TuShare 通用透传、接口目录及语义封装，覆盖海外 AI 产业链、融资融券市场及担保券、期权品种、复权行情、财务报表、资金流、股东、指数、宏观、公告、技术因子等。",
+    "version": "1.4.0",
     "chat_modes": ["stock", "research"],
     "roles": [],
     "tools": _pick(

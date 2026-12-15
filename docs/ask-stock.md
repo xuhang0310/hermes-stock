@@ -41,7 +41,7 @@ SixRabbits Stock 已有可承接的表：
 resolve_stock        股票代码/名称解析
 get_tushare_daily    获取 TuShare 日线并缓存 daily_bars
 get_pro_bar          通过官方 tushare SDK 获取复权/多周期/均线/换手量比综合行情（桥接后台数据源网关）
-list_tushare_apis    按三级分类检索 2026-11-21 全量 281 个 TuShare 接口目录
+list_tushare_apis    按分类、范围检索 TuShare 接口及参数
 tushare_query        通用白名单透传（含 pro_bar SDK 路由、*_vip 季度批量、外汇/期货/美韩宏观等）
 analyze_daily_bars   计算 MA、量比、支撑压力、回撤和风险点
 search_stock_news    使用 Tavily Search 搜索消息面
@@ -64,6 +64,30 @@ action
 observation
 error
 done
+```
+
+## 2026-12-15 海外 AI 产业链、融资融券统计和期权品种
+
+问股和数字人都可以用 `list_tushare_apis` 查目录，再用 `tushare_query` 按需取数。管理端的 `GET /api/tushare/catalog` 读取同一目录。以下六个只读接口沿用项目已有的数据源配置和审计，没有新增定时下载、持久化表或选股规则。
+
+| 官方接口 | 目录分类 | 查询参数示例 | 口径 |
+|---|---|---|---|
+| [aichain_ind](https://tushare.pro/document/2?doc_id=550) | 海外AI产业链 | `ind_name="OpenAI"` | 返回指标代码、分类、模块、频度、单位和来源。也可传 `cat_name` |
+| [aichain_data](https://tushare.pro/document/2?doc_id=551) | 海外AI产业链 | `ts_code="arr.openai", start_date="20260101"` | 保留指标代码的大小写，取值同时查看预测标记 |
+| [margin_mkt_d](https://tushare.pro/document/2?doc_id=539) | 两融及转融通 | `trade_date="20261116"` | 沪深全市场日统计，支持 `start_date`、`end_date`。维持担保比例 `maintenance_ratio` 按小数返回 |
+| [margin_mkt_m](https://tushare.pro/document/2?doc_id=540) | 两融及转融通 | `month="202611"` | 月度区间用 `start_month`、`end_month`，格式 YYYYMM。月度 `avg_maint_ratio` 按百分数返回 |
+| [margin_coll](https://tushare.pro/document/2?doc_id=541) | 两融及转融通 | `ts_code="000001.SZ", trade_date="20261116"` | 担保券数量以万股计，市值以亿元计。以实测可用的接口名为准，文档示例中的 `mrg_guar_stk` 会报错 |
+| [opt_undl](https://tushare.pro/document/2?doc_id=542) | 期权数据 | `exchange="SSE", opt_status="L"` | 查询期权品种层面的标的和规则。逐份合约仍查 `opt_basic`。单次最多 100 条 |
+
+[海外 AI 产业链专题](https://tushare.pro/document/2?doc_id=549) 的 `obs_date` 表示业务日期。月、季、年频可能用期间首日，不能用作已公开日期。数值 `ind_value` 随附 `is_fcst`，即使显式筛选数值字段也保留该标记。1 表示预测，0 表示实际或未标注。缺失数据不补零。
+
+工具顶层 `limit` 控制展示条数，最多 300 条。查询当日担保券截面或分页浏览 AI 指标目录时，在 `params` 里同时传 `limit` 和 `offset`。下面的第二页从第 101 条开始。每次递增一页，直到返回的行数小于请求页长。顶层 `truncated` 仅表示本次返回在工具层被截断，不能据此推断上游已无下一页。
+
+```python
+tushare_query("aichain_ind", {"ind_name": "OpenAI"})
+tushare_query("aichain_data", {"ts_code": "arr.openai", "start_date": "20260101"})
+tushare_query("margin_coll", {"trade_date": "20261116", "limit": 100, "offset": 100},
+              fields="ts_code,trade_date,qty,guar_ratio")
 ```
 
 ## 环境变量

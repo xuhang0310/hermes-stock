@@ -1,4 +1,4 @@
-"""TuShare 接口元数据目录 —— 覆盖 2026-11-21 官方全量 281 个调用标识（及历史兼容接口）。
+"""TuShare 接口元数据目录。2026-12-15 增加海外 AI 产业链、两融统计和期权品种。
 
 数据同步自《Tushare 数据接口目录 2026-11-21》（281 个调用标识：272 个目录主接口 + 9 个正文补充接口，15 个一级分类）：
   - 全量覆盖：股票数据、ETF专题、指数专题、公募基金、期货数据、现货数据、期权数据、
@@ -10,10 +10,10 @@
   api_name        tushare 接口标识（通用透传 tushare_query 的白名单键）
   name_cn         中文名（核对表"接口中文名称"）
   category        分类（核对表"二级分类"为主，粒度适合 list_tushare_apis 三层查询）
-  scope           语义分类：stock|market|finance|macro|news|etf|cb|fund|futures|spot|options|bond|fx|hk|us|portfolio
+  scope           语义分类：stock|market|industry|finance|macro|news|etf|cb|fund|futures|spot|options|bond|fx|hk|us|portfolio
   points_est      tushare 积分"约"值，仅前端展示参考；运行时以 tushare 实际 msg 为准
   params          常见参数（提示性，非强制）
-  default_fields  默认字段；空串=让 tushare 返回全字段
+  default_fields  默认字段；空串表示使用上游默认字段
   desc            简述
   doc_id          tushare 文档 ID
   semantic_tool   对应的语义化封装工具名；None=仅走通用透传 tushare_query
@@ -114,6 +114,24 @@ TUSHARE_CATALOG: list[dict] = [
     {"api_name": "broker_recommend", "name_cn": "券商月度金股", "category": "特色数据", "scope": "finance", "params": ["month", "year"], "default_fields": "", "desc": "券商每月荐股。", "doc_id": 267, "semantic_tool": None},
 
     # ============================================================ 两融及转融通
+    {
+        "api_name": "margin_mkt_d", "name_cn": "融资融券市场每日统计", "category": "两融及转融通", "scope": "market",
+        "params": ["trade_date", "start_date", "end_date"], "default_fields": "",
+        "desc": "沪深全市场日度规模、交易、投资者与担保物。日期 YYYYMMDD，余额单位亿元，maintenance_ratio 为小数。",
+        "doc_id": 539, "semantic_tool": None,
+    },
+    {
+        "api_name": "margin_mkt_m", "name_cn": "融资融券市场月度统计", "category": "两融及转融通", "scope": "market",
+        "params": ["month", "start_month", "end_month"], "default_fields": "",
+        "desc": "沪深两融月末余额、月度发生额及平均维持担保比例。月份 YYYYMM，avg_maint_ratio 单位为%。",
+        "doc_id": 540, "semantic_tool": None,
+    },
+    {
+        "api_name": "margin_coll", "name_cn": "融资融券担保券统计", "category": "两融及转融通", "scope": "stock",
+        "params": ["trade_date", "ts_code", "start_date", "end_date", "limit", "offset"], "default_fields": "",
+        "desc": "个券担保数量（万股）、变动、市值（亿元）和占比。优先按 ts_code 查，整日截面用 params.limit 与 offset 分页。",
+        "doc_id": 541, "semantic_tool": None,
+    },
     {"api_name": "margin", "name_cn": "融资融券交易汇总", "category": "两融及转融通", "scope": "market", "points_est": "~2000", "params": ["trade_date", "exchange_id", "start_date", "end_date"], "default_fields": "", "desc": "融资融券交易汇总。", "doc_id": 58, "semantic_tool": "get_margin"},
     {"api_name": "margin_detail", "name_cn": "融资融券交易明细", "category": "两融及转融通", "scope": "stock", "params": ["ts_code", "trade_date", "start_date", "end_date"], "default_fields": "", "desc": "融资融券交易明细。", "doc_id": 59, "semantic_tool": "get_margin_detail"},
     {"api_name": "margin_secs", "name_cn": "融资融券标的（盘前）", "category": "两融及转融通", "scope": "stock", "params": ["trade_date"], "default_fields": "", "desc": "融资融券标的（盘前更新）。", "doc_id": 326, "semantic_tool": None},
@@ -220,6 +238,19 @@ TUSHARE_CATALOG: list[dict] = [
     {"api_name": "fund_sales_kofia", "name_cn": "韩国分销渠道划分的销售余额", "category": "国际宏观", "scope": "macro", "params": ["start_date", "end_date"], "default_fields": "", "desc": "韩国按分销渠道划分的基金销售余额。", "doc_id": 515, "semantic_tool": None},
     {"api_name": "fund_overseas_kofia", "name_cn": "韩国海外投资基金规模", "category": "国际宏观", "scope": "macro", "params": ["start_date", "end_date"], "default_fields": "", "desc": "韩国海外投资基金规模。", "doc_id": 516, "semantic_tool": None},
 
+    # ============================================================ 海外AI产业链
+    {
+        "api_name": "aichain_ind", "name_cn": "海外AI产业链指标列表", "category": "海外AI产业链", "scope": "industry",
+        "params": ["ts_code", "ind_name", "cat_name", "limit", "offset"], "default_fields": "",
+        "desc": "按指标名或分类查指标代码、模块、单位、频度和来源。覆盖 AI 模型、应用、存储芯片、半导体设备等。",
+        "doc_id": 550, "semantic_tool": None,
+    },
+    {
+        "api_name": "aichain_data", "name_cn": "海外AI产业链指标数据", "category": "海外AI产业链", "scope": "industry",
+        "params": ["ts_code", "start_date", "end_date"], "default_fields": "ts_code,ind_name,obs_date,ind_value,unit,is_fcst",
+        "desc": "使用 aichain_ind 返回的原始代码，如 arr.openai。日期 YYYYMMDD。is_fcst=1 为预测，0 为实际或未标注。obs_date 是业务日期。",
+        "doc_id": 551, "semantic_tool": None,
+    },
     # ============================================================ 大模型语料
     {"api_name": "npr", "name_cn": "国家政策库", "category": "大模型语料", "scope": "news", "params": ["start_date", "end_date"], "default_fields": "", "desc": "国家政策库。", "doc_id": 406, "semantic_tool": None},
     {"api_name": "research_report", "name_cn": "券商研究报告", "category": "大模型语料", "scope": "news", "params": ["ts_code", "report_date", "start_date", "end_date"], "default_fields": "", "desc": "券商研究报告。", "doc_id": 415, "semantic_tool": None},
@@ -305,6 +336,12 @@ TUSHARE_CATALOG: list[dict] = [
     {"api_name": "sge_daily", "name_cn": "上海黄金现货日行情", "category": "现货数据", "scope": "spot", "params": ["trade_date", "start_date", "end_date"], "default_fields": "", "desc": "现货黄金日行情。", "doc_id": 285, "semantic_tool": None},
 
     # ============================================================ 期权数据
+    {
+        "api_name": "opt_undl", "name_cn": "期权品种数据", "category": "期权数据", "scope": "options",
+        "params": ["ts_code", "opt_status", "exchange"], "default_fields": "",
+        "desc": "按品种查标的、规格、行权交割与交易规则。状态 L 正常、P 暂停、D 终止。单次最多 100 条，可按交易所查。",
+        "doc_id": 542, "semantic_tool": None,
+    },
     {"api_name": "opt_basic", "name_cn": "期权合约信息", "category": "期权数据", "scope": "options", "params": ["ts_code", "exchange"], "default_fields": "", "desc": "期权合约信息。", "doc_id": 158, "semantic_tool": None},
     {"api_name": "opt_daily", "name_cn": "期权日行情", "category": "期权数据", "scope": "options", "params": ["ts_code", "trade_date", "start_date", "end_date"], "default_fields": "", "desc": "期权日行情。", "doc_id": 159, "semantic_tool": None},
     {"api_name": "opt_mins", "name_cn": "期权历史分钟行情", "category": "期权数据", "scope": "options", "params": ["ts_code", "freq"], "default_fields": "", "desc": "期权历史分时钟行情。", "doc_id": 341, "semantic_tool": None},
