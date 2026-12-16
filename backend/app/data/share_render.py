@@ -24,6 +24,7 @@ from markdown_it.parser_inline import ParserInline
 from markdown_it.rules_inline.state_inline import Scanned, StateInline
 from markdown_it.token import Token
 
+from backend.app.data.plan_report_render import render_plan_report
 from backend.app.data.share_assets import FIGURE_FONT_DATA_URI
 
 TOC_MIN_SECTIONS = 4  # 超过 3 个二级标题才给目录
@@ -1169,8 +1170,23 @@ def _after_lead(body: str, block: str) -> str:
 
 def render_share_page(*, title: str, meta: dict, content_md: str, expires_on: str) -> str:
     """完整的分享页。expires_on 是展示用的到期日期（北京时间）。"""
-    body, sections = render_markdown(content_md)
     generated = _generated_at(meta)
+    view = meta.get("morning", meta.get("intraday"))
+    if isinstance(view, dict) and view.get("v") == 1:
+        try:
+            if "morning" in meta:
+                # 只将明确标为昨日对账的独立小节折叠。保留其后其他段落，不从历史段落生成挂单。
+                prior = re.search(r"^## (?:昨日|昨天|上一交易日)[^\n]*(?:对账|回款|卖单|成交回报)[^\n]*"
+                                  r"(?s:.*?)(?=^#{1,2} |\Z)", content_md, re.M)
+                text = content_md if not prior else content_md[:prior.start()] + content_md[prior.end():]
+                return render_plan_report(meta, generated, expires_on, article=render_markdown(text)[0],
+                                          history=render_markdown(prior.group())[0] if prior else "",
+                                          report_css=_PAGE_CSS)
+            return render_plan_report(meta, generated, expires_on)
+        except (KeyError, TypeError, ValueError, AttributeError, OSError):
+            # 不完整的快照也应能查看原始报告。旧链接和其他定时任务继续走普通排版。
+            pass
+    body, sections = render_markdown(content_md)
     toc = ""
     if len(sections) >= TOC_MIN_SECTIONS:
         items = "".join(

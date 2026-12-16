@@ -12,6 +12,7 @@ from backend.app.core.models import (
     AgentReport, DigitalHumanProfile, Instrument, IntradaySnapshot, PositionAccount, PositionHoldingSnapshot,
     TradePlan, TradePlanItem, User,
 )
+from backend.app.data.share_render import render_share_page
 from backend.app.plans import intraday
 from backend.app.scheduler import rhythm_scheduler as scheduler
 from tests.test_trade_plans import ACCOUNT, BUY_SYMBOL, OWNER, SELL_SYMBOL, _PlanCase
@@ -70,6 +71,65 @@ class IntradayTests(_PlanCase):
         self.llm.return_value = {"choices": [{"message": {"content": reply}}]}
         return scheduler._run_agent_report(self.snap, now, f"test-{self.sequence}")
 
+    def _page(self, meta=None):
+        body, kwargs = self.pushes[-1]
+        return render_share_page(title="盘中提醒", meta=kwargs["share"].meta if meta is None else meta,
+                                 content_md=body, expires_on="2026-12-31")
+
+    def test_intraday_page_and_card_use_the_same_plan_and_quote_baseline(self):
+        self._plan_ready()
+        self.fire(reply="[0,1]")
+        _, kw = self.pushes[-1]
+        self.assertEqual(kw["card_template"], "grey")
+        self.assertEqual(kw["share"].button_text, "查看盘中详情")
+        self.assertIn("1 条价格条件", kw["card_brief"])
+        page = self._page()
+        for text in ("史璟轩", "data:image/png;base64,", "09:35 北京时间", "早盘版", "1 条价格条件",
+                     "本轮提醒", "22.18", "查看计划进度", kw["share"].meta["plan_url"], "较昨收",
+                     "1 涨", "1 跌", "链接有效期至 2026-12-31"):
+            self.assertIn(text, page)
+        self.assertNotIn(self.old_text, page)
+        self.assertNotIn("无需挂单", page)
+        self.prices[SELL_SYMBOL] = (22.2, 0.7)
+        self.fire(START + timedelta(minutes=30))
+        page = self._page()
+        for text in ("较 09:35", "上轮 22.10", "+0.45%", "+0.70%", "+0.10"):
+            self.assertIn(text, page)
+        self.assertNotIn("本轮提醒", page)
+        self.assertNotIn("22.18", page)
+
+    def test_unavailable_plan_and_missing_prices_are_not_zero_or_flat(self):
+        self.fire(quotes={})
+        page = self._page()
+        self.assertIn("计划待核实", page)
+        self.assertIn("2 待更新", page)
+        self.assertIn("2 只持仓暂缺当日行情", page)
+        self.assertNotIn("2 平", page)
+        self.assertNotIn("无需挂单", page)
+        self.assertNotIn('class="stats"', page)
+        self.assertNotIn("查看计划进度", page)
+
+    def test_mixed_quote_baselines_preserve_comparison_for_each_symbol(self):
+        self.fire(quotes={BUY_SYMBOL: dict(price=15.1, pct_chg=-0.2, trade_date="20261103", is_realtime=True)})
+        self.fire(START + timedelta(minutes=30), reply="[0,1]")
+        page = self._page()
+        self.assertIn("601166 · 较 09:35 15.10", page)
+        self.assertIn("605286 · 较昨收", page)
+
+    def test_share_escapes_dynamic_fields_and_falls_back_for_incomplete_metadata(self):
+        self._plan_ready()
+        self.fire()
+        meta = self.pushes[-1][1]["share"].meta
+        meta["intraday"]["notices"] = ["<script>1</script>"]
+        meta["plan_url"] = "javascript:alert(1)"
+        page = self._page()
+        self.assertIn("&lt;script&gt;1&lt;/script&gt;", page)
+        self.assertNotIn("<script", page)
+        self.assertNotIn("javascript:", page)
+        for fallback in ({}, {"intraday": {"v": 1}}, {"intraday": {"v": 2}}):
+            self.assertIn("22.18", self._page(fallback))
+            self.assertNotIn('class="hero ', self._page(fallback))
+
     def test_same_quote_does_not_resend_but_new_receipt_does(self):
         self._plan_ready()
         self.fire()
@@ -82,9 +142,11 @@ class IntradayTests(_PlanCase):
             db.commit()
         self.fire(START + timedelta(minutes=2))
         self.assertIn("成交回报待核", self.pushes[-1][1]["card_brief"])
+        self.assertIn("成交回报待核", self._page())
         self.prices[SELL_SYMBOL] = (22.2, 0.7)
         self.fire(START + timedelta(minutes=3))
         self.assertNotIn("成交回报待核", self.pushes[-1][1]["card_brief"])
+        self.assertNotIn("成交回报待核", self._page())
         with self.Session() as db:
             item = db.scalar(select(TradePlanItem))
             item.status, item.executed_qty = "partially_executed", 100
@@ -238,12 +300,20 @@ class IntradayTests(_PlanCase):
             self.assertIn(src[:8], result.answer)
             self.assertEqual(self.pushes[-1][1]["owner_user_id"], OWNER)
             self.assertLessEqual(len(self.pushes[-1][1]["card_brief"]), 300)
+            page = self._page()
+            self.assertIn("今日无需挂单", page)
+            self.assertIn("3 个账户全部持有 · " + ("早盘版" if src == "premarket" else "午盘版"), page)
+            self.assertIn("持有<b>22</b>", page)
+            self.assertIn("11 只 · ", page)
+            self.assertIn(row["time"] + " 北京时间", page)
+            self.assertNotRegex(page, "卖单|回款|待核|全成|99[.]98")
             with self.Session() as db:
                 report = db.scalar(select(AgentReport).where(AgentReport.report_id == result.report_id))
                 self.assertEqual(report.content, result.answer)
                 self.assertEqual(report.model_name, None if inject else "default")
                 snapshot = db.get(IntradaySnapshot, (OWNER, day))
                 self.assertEqual(json.loads(snapshot.state_json)["plan_id"], src)
+                self.assertNotIn("intraday", json.loads(snapshot.state_json))
             self.assertEqual(self.pushes[-1][0], result.answer)
             saved = (folder / f"intraday-{row['time']}.md").read_text(encoding="utf-8")
             self.assertIn("无需挂单", saved)

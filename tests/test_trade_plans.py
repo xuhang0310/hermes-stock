@@ -1188,6 +1188,49 @@ class SchedulerIntegrationTests(_PlanCase):
         self.assertEqual(pushed["content"], "同力天启 限价22.18元 卖2,400")
         self.assertRegex(pushed["share"].meta["plan_url"], r"/api/share/[0-9a-f]{32}$")
         self.assertEqual(pushed["share"].meta["plan_stats"], {"sell": 1, "buy": 0, "stop": 0, "hold": 0})
+        self.assertIn("22.18", pushed["card_brief"])
+        self.assertNotIn("无需挂单", pushed["card_brief"])
+        self.assertEqual(pushed["share"].meta["morning"]["accounts"][0]["actions"], ["同力天启 · 挂 22.18 卖 2,400 股"])
+
+    def test_morning_snapshot_keeps_watch_prices_out_of_orders_and_prior_receipts_collapsed(self):
+        from backend.app.data.share_render import render_share_page
+
+        def saves(snap, question, kwargs):
+            self._save([{"account_id": ACCOUNT, "symbol": SELL_SYMBOL, "action": "hold"}])
+
+        text = """同力天启继续持有。
+
+| 股票（代码） | 重点观察价（元） | 说明 |
+|---|---:|---|
+| 同力天启（605286） | 21.19 | 仅观察 |
+| 其他股票（605286） | 99.99 | 不匹配 |
+
+## 昨天两笔卖单的成交和回款还要确认
+
+历史回报待核 <script>alert(1)</script>
+
+| 股票（代码） | 观察价 | 说明 |
+|---|---:|---|
+| 同力天启（605286） | 90.50 | 昨日 |
+
+## 其他信息
+
+保留原文。"""
+        _, _, pushed = self._report(job_key="agent-1-x", name="早盘挂单清单", answer=text, agent_side_effect=saves)
+        meta = pushed["share"].meta
+        self.assertEqual(pushed["card_template"], "grey")
+        self.assertIn("今日无需挂单", pushed["card_brief"])
+        self.assertIn("21.19", pushed["card_brief"])
+        self.assertNotRegex(pushed["card_brief"], "99[.]99|90[.]50|卖单|回款")
+        self.assertEqual(meta["plan_stats"], {"buy": 0, "sell": 0, "hold": 1, "stop": 0})
+        self.assertEqual(len(meta["morning"]["watches"]), 1)
+        page = render_share_page(title="早盘", meta=dict(meta, test_replay=True), content_md=text, expires_on="测试")
+        for token in ("史璟轩", "测试回放", "分账户安排", "持有不动", "今日观察价", "21.19", "早盘原文",
+                      "昨日对账", "历史回报待核", "保留原文", "查看计划进度"):
+            self.assertIn(token, page)
+        self.assertLess(page.index("历史回报待核"), page.index("早盘原文"))
+        self.assertNotIn("<script>", page)
+        self.assertNotIn('<details class="account" open>', page)
 
     def test_forgetting_to_save_triggers_one_repair(self) -> None:
         attempts: list[str] = []

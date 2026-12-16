@@ -6,6 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 - 盘中短提醒经 `plans/intraday.py` 单独生成。禁止把任务模板、工作区文件、自由文本、历史会话或通用工具交给这一轮模型。只允许默认模型选择当日行情变化的下标，程序根据生效计划生成所有操作和回报文字。
 - `intraday_snapshots` 只记录本人同日上次发送成功的对照。报告仍归档给晚报使用。改动前先看 `docs/quant-order-plan.md`，回归运行 `python -m unittest tests.test_intraday_isolation tests.test_trade_plans tests.test_feishu_schedule_notifications`。
+- 史璟轩早盘、盘中卡片和黑金手机页共用推送时的结构化计划。页面由 `data/plan_report_render.py` 渲染 `report_shares.meta_json` 的 `morning` 或 `intraday` 字段，标题及统计不能触发推送。观察价只供展示，不能从正文或历史计划补挂单。
 
 ### 2026-12-15 工作台、复盘和来源核对
 

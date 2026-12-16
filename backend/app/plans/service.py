@@ -663,6 +663,103 @@ def activate_for_report(
     return ActivationResult(note=note, plan_url=plan_url, plan_id=plan.plan_id, stats=_plan_stats(items))
 
 
+def plan_heading(plan: TradePlan, items: list[TradePlanItem]) -> dict[str, str]:
+    """早盘和盘中共用同一版计划的标题，观察价和报告文字不能增加挂单。"""
+    count = sum(bool(rules.item_family(i.action)) for i in items)
+    cancelled = sum(i.action == "cancel" for i in items)
+    stops = sum(i.action == "stop_loss" for i in items)
+    accounts = len({i.account_id for i in items})
+    phase = {"premarket": "早盘版", "midday": "午盘版"}.get(plan.source, rules.SOURCE_LABELS.get(plan.source, "当日计划"))
+    caption = f"{accounts} 个账户"
+    if count:
+        headline = f"{count} 条价格条件"
+    elif cancelled:
+        headline = "今日无新增挂单"
+    else:
+        headline = "今日无需挂单"
+        caption += "全部持有"
+    caption += f" · {phase}"
+    if stops:
+        caption += f" · 止损 {stops} 条"
+    if cancelled:
+        caption += f" · 撤单 {cancelled} 条"
+    return {"headline": headline, "caption": caption, "plan_version": plan.plan_id[:8]}
+
+
+def morning_report_view(db: Session, plan: TradePlan, items: list[TradePlanItem], text: str) -> dict:
+    """只从本报告已核对的计划生成分账户安排。独立的观察价表只供展示。"""
+    if (plan.source != "premarket" or not plan.activated_at or not items
+            or any(i.owner_user_id != plan.owner_user_id or i.plan_id != plan.plan_id or not i.text_matched
+                   or i.action not in rules.ACTION_LABELS or i.valid_until < plan.plan_date for i in items)):
+        return {}
+    ids = {i.account_id for i in items}
+    labels = account_labels(db, ids, owner_user_id=plan.owner_user_id)
+    groups = {}
+    for item in items:
+        group = groups.setdefault(item.account_id, {"label": labels[item.account_id], "actions": [], "held": []})
+        name = item.name or item.symbol
+        if item.action == "hold":
+            group["held"].append(name)
+        else:
+            desc = rules.describe_plan(item.action, item.trigger_type, item.trigger_price, item.quantity)
+            blocker = funding_blocker(db, item, items)
+            if blocker:
+                desc = f"{blocker} · {desc}"
+            group["actions"].append(f"{name} · {desc}")
+    view = plan_heading(plan, items)
+    view.update(v=1, observed_at=beijing_time(plan.activated_at).strftime("%Y-%m-%d %H:%M"),
+                accounts=list(groups.values()), watches=_observation_rows(text, items))
+    return view
+
+
+def _observation_rows(text: str, items: list[TradePlanItem]) -> list[dict]:
+    """只摘录明示为观察价、代码和名称与本计划相符且只有一个数值的表格行。"""
+    known = {(i.symbol[:6], i.name) for i in items}
+    rows = []
+    in_table = False
+    history = False
+    for line in text.splitlines():
+        if re.match(r"^#{1,2}\s", line):
+            history = bool(re.match(r"^#{1,2}\s+(?:昨天|昨日|上一交易日|历史)", line))
+            in_table = False
+        if history:
+            continue
+        cols = [c.strip().strip("*") for c in line.strip().strip("|").split("|")]
+        if len(cols) < 2:
+            in_table = False
+        elif re.fullmatch(r"(?:重点|今日)?观察价(?:[（(]元[）)])?", cols[1]):
+            in_table = True
+        elif in_table:
+            stock = re.fullmatch(r"(.+?)\s*[（(](\d{6})(?:\.[A-Z]{2})?[）)]", cols[0])
+            price = re.fullmatch(r"(\d{1,6}(?:\.\d{1,4})?)\s*元?", cols[1])
+            if stock and price and (stock[2], stock[1]) in known and float(price[1]) > 0:
+                rows.append({"name": stock[1], "code": stock[2], "price": price[1]})
+    return rows
+
+
+def plan_card_brief(view: dict, changes: list[str] | None = None) -> str:
+    """头部仅展示已核对的计划，整行截取避免截掉条件。"""
+    if changes is None:
+        changes = [f"{g['label']} · {line}" for g in view["accounts"] for line in g["actions"]]
+        if view["watches"]:
+            changes.append("仅观察 · " + "、".join(f"{w['name']} {w['price']} 元" for w in view["watches"]))
+    brief = f"**{view['headline']}**\n{view['caption']}"
+    for i, line in enumerate(changes):
+        if i == 5 or len(brief) + len(line) > 270:
+            return brief + "\n其余内容见完整报告"
+        brief += "\n• " + line
+    return brief
+
+
+def plan_report_meta(db: Session, plan_id: str, items: list[TradePlanItem]) -> dict[str, Any]:
+    """统计取自已核对的同一版明细，没有分享入口时仍可展示笔数。"""
+    meta: dict[str, Any] = {"plan_stats": _plan_stats(items)}
+    share_id = plan_share_id(db, plan_id)
+    if share_id:
+        meta["plan_url"] = share_url(share_id)
+    return meta
+
+
 def current_plan_meta(db: Session, owner_user_id: int, today: str, *, plan_id: str | None = None) -> dict[str, Any]:
     """盘中提醒这类不出计划的报告也带上今天的计划入口和笔数；今天没有已生效的计划就返回空。"""
     plan = db.scalar(
@@ -677,10 +774,8 @@ def current_plan_meta(db: Session, owner_user_id: int, today: str, *, plan_id: s
     )
     if plan is None or (plan_id is not None and plan.plan_id != plan_id):
         return {}
-    share_id = plan_share_id(db, plan.plan_id)
-    if not share_id:
-        return {}
-    return {"plan_url": share_url(share_id), "plan_stats": _plan_stats(plan_items(db, plan.plan_id))}
+    meta = plan_report_meta(db, plan.plan_id, plan_items(db, plan.plan_id))
+    return meta if "plan_url" in meta else {}
 
 
 def plan_share_id(db: Session, plan_id: str) -> str | None:
@@ -829,13 +924,12 @@ def _account_label(account: PositionAccount | None, account_id: int | None) -> s
     return f"{broker} 账户{account_id}"
 
 
-def account_labels(db: Session, account_ids: set[int | None]) -> dict[int | None, str]:
+def account_labels(db: Session, account_ids: set[int | None], *, owner_user_id: int | None = None) -> dict[int | None, str]:
     known = {i for i in account_ids if i is not None}
-    rows = (
-        {row.id: row for row in db.scalars(select(PositionAccount).where(PositionAccount.id.in_(known))).all()}
-        if known
-        else {}
-    )
+    query = select(PositionAccount).where(PositionAccount.id.in_(known))
+    if owner_user_id is not None:
+        query = query.where(PositionAccount.owner_user_id == owner_user_id)
+    rows = {row.id: row for row in db.scalars(query)} if known else {}
     return {account_id: _account_label(rows.get(account_id), account_id) for account_id in account_ids}
 
 

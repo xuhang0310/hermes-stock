@@ -19,7 +19,7 @@ from backend.app.core.models import (
 from backend.app.events.service import QUEUED
 from backend.app.market.stock_tools import get_realtime_quotes
 from backend.app.plans import rules
-from backend.app.plans.service import current_plan_meta, funding_blocker, open_holdings, to_utc
+from backend.app.plans.service import funding_blocker, open_holdings, plan_card_brief, plan_heading, plan_report_meta, to_utc
 
 logger = get_logger("intraday")
 # 单个节律调度进程内，手动执行与定时执行共用一份对照。多次启动由 job_runs 认领锁保护。
@@ -161,7 +161,9 @@ def _plan(db, owner, now):
         if block:
             line += "，" + block
         states[key] = line
-    return plan.plan_id, summary, states, current_plan_meta(db, owner, day, plan_id=plan.plan_id)
+    meta = plan_report_meta(db, plan.plan_id, items)
+    meta["intraday"] = plan_heading(plan, items)
+    return plan.plan_id, summary, states, meta
 
 
 def _previous(db, owner, now):
@@ -212,6 +214,11 @@ def build(session_factory, owner: int, now: datetime) -> Bulletin:
     lines = []
     if not prev or summary != prev["summary"] or actions or removed:
         lines.append(summary + (f" · 版本 {plan_id[:8]}" if plan_id else ""))
+    # 飞书和手机共用一份展示快照，统计和标题不参与去重，也不回传给模型。
+    view = meta.setdefault("intraday", {"headline": "计划待核实", "caption": summary})
+    view.update(v=1, observed_at=now.strftime("%Y-%m-%d %H:%M"), previous_time=prev.get("time"),
+                quotes=[], focus=[])
+    change_start = len(lines)
     if removed:
         lines.append(f"{removed} 条原条件已不再沿用")
     lines.extend(actions)
@@ -219,29 +226,28 @@ def build(session_factory, owner: int, now: datetime) -> Bulletin:
         lines.append("持仓新增消息待复核 · " + "、".join(news))
     if missing and missing != prev.get("missing"):
         lines.append(f"{len(missing)} 只持仓暂缺当日行情")
-    if not symbols and prev.get("quotes"):
+    if not symbols and (not prev or prev.get("quotes")):
         lines.append("当前没有持仓")
+    view["notices"] = lines[change_start:]
     changes = {c["symbol"]: c for c in _changes(prices, last)}
     for s in focus:
         if s not in changes:
             continue
         c = changes[s]
         base = f"较 {prev['time']}" if c["previous"] else "较昨收"
-        pct = f" · {base} {c['change_pct']:+.2f}%" if c["change_pct"] is not None else ""
+        move = f"{c['change_pct']:+.2f}%" if c["change_pct"] is not None else ""
+        pct = f" · {base} {move}" if move else ""
         volume = ""
         if c["previous"] and c["previous"].get("volume") is not None and prices[s]["volume"] is not None:
             extra = prices[s]["volume"] - c["previous"]["volume"]
             if extra > 0:
-                volume = f"，区间成交量 {extra:,.0f}"
-        lines.append(f"{names[s]} {rules.format_price(prices[s]['price'])} 元{pct}{volume}")
-    if not prev and not symbols:
-        lines.append("当前没有持仓")
-    brief = ""
-    for i, line in enumerate(lines):
-        if i == 5 or len(brief) + len(line) > 260:
-            brief += "\n其余变化见完整报告"
-            break
-        brief = (brief + "\n" + line).strip()
+                volume = f"区间成交量 {extra:,.0f}"
+        price = rules.format_price(prices[s]["price"])
+        view["focus"].append(dict(name=names[s], code=s[:6], price=price, base=base, move=move,
+                                  previous=rules.format_price(c["previous"]["price"]) if c["previous"] else "",
+                                  volume=volume))
+        lines.append(f"{names[s]} {price} 元{pct}" + ("，" + volume if volume else ""))
+    brief = plan_card_brief(view, lines[change_start:])
     body = [f"## {now:%m月%d日 %H:%M} 盘中变化", *[f"- {x}" for x in lines or ["本轮无新增变化"]]]
     if plan_id and not any(plan_id[:8] in x for x in lines):
         body.append(f"\n{now:%Y-%m-%d} · 生效计划 {plan_id[:8]} · {summary}")
@@ -252,7 +258,11 @@ def build(session_factory, owner: int, now: datetime) -> Bulletin:
             price = rules.format_price(row["price"]) if row else "待更新"
             day_pct = f"{row['pct']:+.2f}%" if row and row["pct"] is not None else "—"
             delta = f"{row['price'] - last[s]['price']:+.2f}" if row and s in last else "—"
+            view["quotes"].append(dict(name=names[s], code=s[:6], price=price, day_pct=day_pct, delta=delta))
             body.append(f"| {names[s]}（{s[:6]}） | {price} | {day_pct} | {delta} |")
+    # MySQL 的 meta_json 为 TEXT。超大持仓仍可从原有 Markdown 看完整报告。
+    if len(json.dumps(meta, ensure_ascii=False).encode()) > 60_000:
+        del meta["intraday"]
     return Bulletin("\n".join(body), brief, meta, state, bool(lines), model)
 
 

@@ -41,12 +41,16 @@ from backend.app.plans.service import (
     ActivationResult,
     activate_for_report,
     current_plan_meta,
+    morning_report_view,
+    plan_card_brief,
+    plan_items,
     reconciliation_text,
     repair_question,
     repair_request,
 )
 from backend.app.core.models import (
     AgentReport,
+    TradePlan,
     AgentRun,
     AgentTeamRun,
     AiChatMessage,
@@ -802,25 +806,39 @@ def _publish_report(snap, now, job_run_id, answer, model_name, digest_event_ids,
         if snap["push_channel_key"] and (bulletin is None or bulletin.changed):
             trigger_label = "手动执行" if snap.get("trigger_type") == "manual" else "自动调度"
             digital_human_name = profile.name if profile else (snap["digital_human_code"] or "系统")
+            card_title, button, brief = title, None, True
+            if bulletin:
+                card_title = f"史璟轩 · 盘中提醒 | {now:%Y-%m-%d %H:%M}"
+                button, brief = "查看盘中详情", bulletin.brief
+            elif plan_source == "premarket" and plan_result.plan_id and not plan_result.note:
+                plan = session.get(TradePlan, plan_result.plan_id)
+                if (plan and plan.owner_user_id == snap.get("owner_user_id") and plan.report_id == report_id
+                        and plan.plan_date == now.date().isoformat() and plan.status == "active"):
+                    morning = morning_report_view(session, plan, plan_items(session, plan.plan_id), answer)
+                    if morning and len(json.dumps(morning, ensure_ascii=False).encode()) <= 60_000:
+                        plan_meta.update(morning=morning, plan_stats=plan_result.stats)
+                        card_title = f"史璟轩 · 早盘计划 | {now:%Y-%m-%d}"
+                        button, brief = "查看早盘计划", plan_card_brief(morning)
             notification = send_feishu(
                 session,
                 snap["push_channel_key"],
-                title,
+                card_title,
                 answer,
                 report_id=report_id,
-                card_template=_CARD_TEMPLATE_BY_JOB.get(snap["job_key"], "blue"),
+                card_template="grey" if button else _CARD_TEMPLATE_BY_JOB.get(snap["job_key"], "blue"),
                 card_metadata=[
                     ("任务", snap["name"]),
                     ("数字人", digital_human_name),
                     ("触发方式", trigger_label),
                     ("生成时间", generated_text),
                 ],
-                card_footer="SixRabbits Stock | 自动生成，仅供研究与复盘，不构成投资建议",
-                card_brief=bulletin.brief if bulletin else True,
+                card_footer=("史璟轩" if button else "SixRabbits Stock") + " | 自动生成，仅供研究与复盘，不构成投资建议",
+                card_brief=brief,
                 owner_user_id=snap.get("owner_user_id"),
                 share=ShareSpec(
                     source_type="agent_report",
                     source_ref=report_id,
+                    button_text=button,
                     owner_user_id=snap.get("owner_user_id"),
                     meta={
                         "digital_human": digital_human_name,
