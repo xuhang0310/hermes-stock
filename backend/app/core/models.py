@@ -2317,6 +2317,10 @@ class TradePlanItem(Base):
     trigger_price: Mapped[float | None] = mapped_column(Float)
     quantity: Mapped[float | None] = mapped_column(Float)
     funding_note: Mapped[str | None] = mapped_column(Text)
+    funding_sell_no: Mapped[int | None] = mapped_column(Integer)  # 同版明细序号，从 1 开始
+    buy_before: Mapped[str | None] = mapped_column(String(5))
+    buy_fee: Mapped[float | None] = mapped_column(Float)
+    prior_sell_id: Mapped[int | None] = mapped_column(Integer)
     advised_quantity: Mapped[float | None] = mapped_column(Float)  # 代码建议：正数卖，负数可补，0 不动，空表示没有建议
     size_note: Mapped[str | None] = mapped_column(Text)  # 股数和建议不同的理由
     hold_reason: Mapped[str | None] = mapped_column(String(24))
@@ -2333,6 +2337,18 @@ class TradePlanItem(Base):
     executed_qty: Mapped[float] = mapped_column(Float, nullable=False, default=0)
     trade_ids: Mapped[str | None] = mapped_column(Text)  # 对账匹配到的 position_trades.id，JSON 数组
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class PlanSaleCheck(Base):
+    """仅保存卖出核对证据，不改持仓、资金或成交流水。相同条件跨版本共用当天记录。"""
+    __tablename__ = "plan_sale_checks"
+    condition_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_user_id: Mapped[int] = mapped_column(Integer, index=True)
+    plan_date: Mapped[str] = mapped_column(String(10))
+    evidence_json: Mapped[str] = mapped_column(Text, default="{}")
+    skipped: Mapped[bool] = mapped_column(Boolean, default=False)
+    resolved: Mapped[bool] = mapped_column(Boolean, default=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime)
 
 
 class MarketDailyReturn(Base):

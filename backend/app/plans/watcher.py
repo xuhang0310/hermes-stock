@@ -17,6 +17,7 @@ from backend.app.data.share_service import ShareSpec
 from backend.app.events.service import flag_text, open_flags
 from backend.app.feishu.feishu import SKIPPED, send_feishu
 from backend.app.plans import rules
+from backend.app.plans.funding import dependent, reviewed_sales
 from backend.app.plans.service import (
     account_labels,
     beijing_time,
@@ -150,10 +151,12 @@ def _send_due_alerts(quotes: dict[str, dict[str, Any]], now: datetime, *, sessio
         ).all()
         groups: dict[tuple[int, str | None], list[tuple[TradePlanItem, TradePlan]]] = {}
         versions: dict[str, list[TradePlanItem]] = {}
+        checked_sales = set()
         for item, plan in rows:
             if plan.plan_id not in versions:
                 versions[plan.plan_id] = plan_items(db, plan.plan_id)
-            if funding_blocker(db, item, versions[plan.plan_id]):
+                checked_sales.update(reviewed_sales(db, plan, versions[plan.plan_id]))
+            if item.id in checked_sales or dependent(item) or funding_blocker(db, item, versions[plan.plan_id]):
                 continue
             # 重跑或午盘沿用同一天的条件，不再次推送。不同账户、方向或改价、改量仍独立提醒。
             prior = db.scalar(

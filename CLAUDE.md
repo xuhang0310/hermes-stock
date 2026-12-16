@@ -3,6 +3,8 @@
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 ### 2026-12-16 盘中短提醒
+- 先卖后买由 `plans/funding.py` 统一核对。早午盘、盘中统计、登录后的复制和导出只取 `project().ready`。计划不齐显示待核。昨日对账单列，仅明确关联的旧账标在对应买单上。等待买单不得由触价、模型文字、其他账户资金解锁。
+- `plan_sale_checks` 只存核对证据、当日跳过和提醒去重状态。无券商接入。登录本人在 `PlanReview.vue` 填累计数，核齐只在页面显示，不能记交易、改持仓或推送。内部只读回报分笔按编号去重。改动时加跑 `python -m unittest tests.test_plan_funding`。
 
 - 盘中短提醒经 `plans/intraday.py` 单独生成。禁止把任务模板、工作区文件、自由文本、历史会话或通用工具交给这一轮模型。只允许默认模型选择当日行情变化的下标，程序根据生效计划生成所有操作和回报文字。
 - `intraday_snapshots` 只记录本人同日上次发送成功的对照。报告仍归档给晚报使用。改动前先看 `docs/quant-order-plan.md`，回归运行 `python -m unittest tests.test_intraday_isolation tests.test_trade_plans tests.test_feishu_schedule_notifications`。

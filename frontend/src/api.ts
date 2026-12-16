@@ -192,7 +192,7 @@ type PromptRecommendationResponse = {
   refreshing?: boolean
 }
 
-async function request<T>(url: string, options?: RequestInit): Promise<T> {
+export async function request<T>(url: string, options?: RequestInit): Promise<T> {
   const isFormData = options?.body instanceof FormData
   const headers: Record<string, string> = isFormData ? {} : { 'Content-Type': 'application/json' }
   if (options?.headers) Object.assign(headers, options.headers as Record<string, string>)

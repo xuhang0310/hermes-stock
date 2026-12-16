@@ -19,7 +19,8 @@ from backend.app.core.models import (
 from backend.app.events.service import QUEUED
 from backend.app.market.stock_tools import get_realtime_quotes
 from backend.app.plans import rules
-from backend.app.plans.service import funding_blocker, open_holdings, plan_card_brief, plan_heading, plan_report_meta, to_utc
+from backend.app.plans import funding
+from backend.app.plans.service import funding_blocker, open_holdings, plan_card_brief, plan_report_meta, to_utc
 
 logger = get_logger("intraday")
 # 单个节律调度进程内，手动执行与定时执行共用一份对照。多次启动由 job_runs 认领锁保护。
@@ -139,16 +140,29 @@ def _plan(db, owner, now):
     actions = [i for i in items if rules.item_family(i.action)]
     if any(not _SYMBOL.fullmatch(i.symbol) or not i.quantity or not i.trigger_price for i in actions):
         return None, "今日计划条件不完整，请核对计划页", {}, {}
+    view = funding.project(db, plan, items, now)
+    if view.get("incomplete"):
+        return None, "今日计划未出齐，待核", {}, {}
     summary = (f"今日计划有 {len(actions)} 条价格条件" if actions else
                "今日计划无新增挂单" if any(i.action == "cancel" for i in items) else "今日全部持有，无需挂单")
     names = _label(db, {i.symbol for i in actions})
     states = {}
+    linked = {w["sell_id"] for w in view["waiting"] if w.get("sell_id")}
+    if linked:
+        summary = "今日有先卖后买计划，请按最新核对记录复核"
     for item in actions:
+        if funding.dependent(item):
+            continue
         # 版本只用于溯源。跨午盘原样沿用且状态不变的条件不用再次提示。
         key = json.dumps([item.account_id, item.symbol, item.action, item.trigger_type,
                           item.trigger_price, item.quantity], separators=(",", ":"))
-        desc = rules.describe_plan(item.action, item.trigger_type, item.trigger_price, item.quantity)
+        desc = ("核对原卖单" if item.id in linked else
+                rules.describe_plan(item.action, item.trigger_type, item.trigger_price, item.quantity))
         line = f"账户{item.account_id} · {names[item.symbol]} · {desc}"
+        if item.id in linked:
+            # 手工核对不触发另一条飞书，条件满足由核对模块单独去重。
+            states[key] = line
+            continue
         if item.triggered_at:
             line += "，已触价"
         if item.executed_qty:
@@ -162,7 +176,7 @@ def _plan(db, owner, now):
             line += "，" + block
         states[key] = line
     meta = plan_report_meta(db, plan.plan_id, items)
-    meta["intraday"] = plan_heading(plan, items)
+    meta["intraday"] = {k: view[k] for k in ("headline", "caption", "plan_version", "counts", "holdings", "hold_only")}
     return plan.plan_id, summary, states, meta
 
 
@@ -216,7 +230,7 @@ def build(session_factory, owner: int, now: datetime) -> Bulletin:
         lines.append(summary + (f" · 版本 {plan_id[:8]}" if plan_id else ""))
     # 飞书和手机共用一份展示快照，统计和标题不参与去重，也不回传给模型。
     view = meta.setdefault("intraday", {"headline": "计划待核实", "caption": summary})
-    view.update(v=1, observed_at=now.strftime("%Y-%m-%d %H:%M"), previous_time=prev.get("time"),
+    view.update(v=2, observed_at=now.strftime("%Y-%m-%d %H:%M"), previous_time=prev.get("time"),
                 quotes=[], focus=[])
     change_start = len(lines)
     if removed:

@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from backend.app.core.models import PositionAccount, TradePlan
 from backend.app.core.settings import settings
 from backend.app.plans import rules
+from backend.app.plans.funding import dependent
 from backend.app.plans.service import funding_blocker, open_holdings, plan_items
 from backend.app.skills.agent_workspace import workspace_user_scope, ws_write_file
 
@@ -47,6 +48,9 @@ def dashboard_plan(db: Session, owner: int | None, day: str) -> dict:
     def descriptions(items):
         out = {}
         for item in items:
+            if dependent(item):
+                out.setdefault(key(item), []).append("先卖后买，请打开最新计划复核")
+                continue
             desc = rules.describe_plan(item.action, item.trigger_type, item.trigger_price, item.quantity)
             if item.hold_reason:
                 desc += "，" + item.hold_reason
@@ -92,6 +96,9 @@ def plan_context(db: Session, owner: int, day: str, *, history: bool) -> str:
         parts.append(f"{rules.SOURCE_LABELS[plan.source]} {plan.plan_id}（{plan.status}）")
         for item in plan_items(db, plan.plan_id):
             action = rules.describe_plan(item.action, item.trigger_type, item.trigger_price, item.quantity)
+            if dependent(item):
+                action += f"（等待单，不计入可挂，指定本版第{item.funding_sell_no or '待核'}笔卖单"
+                action += f"，截止 {item.buy_before or '待核'}，买入费用 {item.buy_fee if item.buy_fee is not None else '待核'}）"
             evidence = f"登记成交 {item.executed_qty:g} 股" if item.executed_qty else "成交待核"
             if not rules.item_family(item.action):
                 evidence = "无需成交"

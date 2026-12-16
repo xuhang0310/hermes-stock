@@ -33,13 +33,14 @@ from backend.app.agent_runtime.profile_access import target_roles_allow
 from backend.app.ai.plain_rewrite import rewrite_plain
 from backend.app.data.share_service import ShareSpec, create_share_link
 from backend.app.feishu.feishu import SKIPPED, send_feishu
-from backend.app.plans import intraday
+from backend.app.plans import funding, intraday
 from backend.app.plans.rules import MARKET_CLOSE, plan_source_for_job, report_prompt
 from backend.app.plans.reports import ReportResult, archive_report, plan_context
 from backend.app.plans.service import (
     PLAN_SAVE_INSTRUCTION,
     ActivationResult,
     activate_for_report,
+    beijing_time,
     current_plan_meta,
     morning_report_view,
     plan_card_brief,
@@ -690,7 +691,8 @@ def _run_agent_report(
     question = f"{question}\n\n执行约束：{_scheduled_execution_constraints(str(snap['job_key']), plan_source)}"
     if plan_source in {"premarket", "midday"}:
         question += ("\n只列计划日的安排。上个交易日未续挂的卖出、历史回报和回款核对留给晚报，"
-                     "不得作为今天的条件或待办。明确区分观察价和当日有效计划。")
+                     "不得作为今天的条件或待办。仅当某笔买单明确依赖未核回款时，用 prior_sell_id 标记该笔受影响的买单。"
+                     "先卖后买用 funding_sell_no 关联同户卖单。等待买单单列，不进可挂清单。明确区分观察价和当日有效计划。")
     if plan_source:
         question += "\n定稿报告与版本由系统自动归档，不要自行写入或覆盖报告文件，仍须调用 save_trade_plan。"
         question += "\n对 hold 条目，按原意填 hold_reason（主动看好、条件未到、资料不足），不能确定则填原因未登记。"
@@ -766,6 +768,31 @@ def _publish_report(snap, now, job_run_id, answer, model_name, digest_event_ids,
                 _log("WARNING", "计划报告文件归档失败", {"run_id": job_run_id, "error": str(exc)[:240]})
                 warnings.append("工作区归档失败，请从执行历史查看报告。")
                 answer += "\n\n" + warnings[-1]
+        # 原始报告留在本人工作区。供推送和报告导出的清单绝不从自然语言中提取可挂价量。
+        morning = None
+        if plan_source in {"premarket", "midday"}:
+            plan = session.get(TradePlan, plan_result.plan_id) if plan_result.plan_id else None
+            if (plan and plan.owner_user_id == snap.get("owner_user_id") and plan.report_id == report_id
+                    and plan.plan_date == now.date().isoformat() and plan.status == "active"):
+                version_items = plan_items(session, plan.plan_id)
+                if plan_source == "premarket":
+                    morning = morning_report_view(session, plan, version_items, answer)
+                elif any(funding.dependent(i) for i in version_items) or not funding.complete(session, plan, version_items):
+                    # 任务开始时计划尚未生效，按定稿时刻校验，避免把刚生成的午盘版本误判成过期。
+                    morning = funding.project(session, plan, version_items, beijing_time(plan.activated_at) or now)
+                    morning.update(watches=[], midday=True)
+            elif not plan or plan.plan_date == now.date().isoformat():
+                morning = funding.pending_view()
+                morning["midday"] = plan_source == "midday"
+            if morning:
+                morning.setdefault("observed_at", now.strftime("%Y-%m-%d %H:%M"))
+                if morning.get("incomplete"):
+                    plan_meta = {}
+                    answer = "待核 · 计划未出齐，请核对完整计划。" + (plan_result.note or "")
+                elif morning.get("waiting"):
+                    answer = "\n".join([morning["headline"], *[f"{r['label']} · {r['text']}" for r in morning["ready"]]])
+                if len(json.dumps(morning, ensure_ascii=False).encode()) <= 60_000:
+                    plan_meta.update(morning=morning, plan_stats=plan_result.stats or {})
         profile = session.scalar(
             select(DigitalHumanProfile).where(DigitalHumanProfile.code == snap["digital_human_code"]).limit(1)
         )
@@ -810,15 +837,10 @@ def _publish_report(snap, now, job_run_id, answer, model_name, digest_event_ids,
             if bulletin:
                 card_title = f"史璟轩 · 盘中提醒 | {now:%Y-%m-%d %H:%M}"
                 button, brief = "查看盘中详情", bulletin.brief
-            elif plan_source == "premarket" and plan_result.plan_id and not plan_result.note:
-                plan = session.get(TradePlan, plan_result.plan_id)
-                if (plan and plan.owner_user_id == snap.get("owner_user_id") and plan.report_id == report_id
-                        and plan.plan_date == now.date().isoformat() and plan.status == "active"):
-                    morning = morning_report_view(session, plan, plan_items(session, plan.plan_id), answer)
-                    if morning and len(json.dumps(morning, ensure_ascii=False).encode()) <= 60_000:
-                        plan_meta.update(morning=morning, plan_stats=plan_result.stats)
-                        card_title = f"史璟轩 · 早盘计划 | {now:%Y-%m-%d}"
-                        button, brief = "查看早盘计划", plan_card_brief(morning)
+            elif morning:
+                phase = "午盘计划" if plan_source == "midday" else "早盘计划"
+                card_title = f"史璟轩 · {phase} | {now:%Y-%m-%d}"
+                button, brief = f"查看{phase}", plan_card_brief(morning)
             notification = send_feishu(
                 session,
                 snap["push_channel_key"],

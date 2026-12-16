@@ -337,18 +337,22 @@ class MigrationTests(unittest.TestCase):
 
     def test_an_old_database_is_upgraded(self) -> None:
         altered = self._run(_FakeConnection(set(), {("shadow_accounts", "uq_shadow_real_account")}))
-        self.assertEqual(len(altered), 11)
+        self.assertEqual(len(altered), 15)
         self.assertIn("ADD COLUMN turnover_rate_f", altered[0])
         self.assertIn("ADD COLUMN advised_quantity", altered[1])
         self.assertIn("ADD COLUMN size_note", altered[2])
         self.assertIn("ADD COLUMN hold_reason VARCHAR(24) NULL", altered[3])
-        self.assertIn("ADD COLUMN strategy", altered[4])
-        self.assertIn("DROP INDEX uq_shadow_real_account", altered[5])
-        self.assertIn("uq_shadow_account_strategy", altered[6])
-        self.assertIn("DELETE FROM advice_outcomes", altered[7])
-        self.assertIn("ADD COLUMN account_id", altered[8])
-        self.assertIn("uq_advice_outcome_account", altered[9])
-        self.assertIn("ix_advice_outcomes_owner_date", altered[10])
+        self.assertEqual(altered[4:8], [
+            "ALTER TABLE trade_plan_items ADD COLUMN " + ddl for ddl in
+            ("funding_sell_no INT NULL", "buy_before VARCHAR(5) NULL", "buy_fee FLOAT NULL", "prior_sell_id INT NULL")
+        ])
+        self.assertIn("ADD COLUMN strategy", altered[8])
+        self.assertIn("DROP INDEX uq_shadow_real_account", altered[9])
+        self.assertIn("uq_shadow_account_strategy", altered[10])
+        self.assertIn("DELETE FROM advice_outcomes", altered[11])
+        self.assertIn("ADD COLUMN account_id", altered[12])
+        self.assertIn("uq_advice_outcome_account", altered[13])
+        self.assertIn("ix_advice_outcomes_owner_date", altered[14])
 
     def test_a_current_database_is_left_alone(self) -> None:
         columns = {
@@ -357,6 +361,10 @@ class MigrationTests(unittest.TestCase):
             ("trade_plan_items", "advised_quantity"),
             ("trade_plan_items", "size_note"),
             ("trade_plan_items", "hold_reason"),
+            ("trade_plan_items", "funding_sell_no"),
+            ("trade_plan_items", "buy_before"),
+            ("trade_plan_items", "buy_fee"),
+            ("trade_plan_items", "prior_sell_id"),
             ("advice_outcomes", "account_id"),
         }
         connection = _FakeConnection(columns, {("shadow_accounts", "uq_shadow_account_strategy")})

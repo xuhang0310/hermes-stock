@@ -1172,9 +1172,11 @@ def render_share_page(*, title: str, meta: dict, content_md: str, expires_on: st
     """完整的分享页。expires_on 是展示用的到期日期（北京时间）。"""
     generated = _generated_at(meta)
     view = meta.get("morning", meta.get("intraday"))
-    if isinstance(view, dict) and view.get("v") == 1:
+    if isinstance(view, dict) and view.get("v") in (1, 2):
         try:
             if "morning" in meta:
+                if view.get("incomplete") or view.get("waiting"):
+                    return render_plan_report(meta, generated, expires_on)
                 # 只将明确标为昨日对账的独立小节折叠。保留其后其他段落，不从历史段落生成挂单。
                 prior = re.search(r"^## (?:昨日|昨天|上一交易日)[^\n]*(?:对账|回款|卖单|成交回报)[^\n]*"
                                   r"(?s:.*?)(?=^#{1,2} |\Z)", content_md, re.M)

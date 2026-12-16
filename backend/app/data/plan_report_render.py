@@ -90,6 +90,21 @@ a.plan-link{display:flex;align-items:center;justify-content:space-between;color:
 .plan-link span{margin-left:auto;color:#c3b498;font-weight:400;font-size:11px}
 .plan-link .arrow{transform:rotate(-45deg);border-color:var(--gold);margin:0 2px 0 7px}
 footer{line-height:1.9}
+.order-counts div{display:grid;gap:6px;text-align:center}
+.order-counts div b{font-size:19px}
+.stats .held-total{grid-column:1/-1;display:block;color:#ffdfa4;font-size:16px;text-align:center}
+.check{padding:14px;border-color:#5e4d32;background:#211d16;margin-bottom:10px}
+.check b{font-size:15px}
+.check p{margin:9px 0;color:#f7ebd1}
+.check small{color:#dac49e}
+.links{display:flex;gap:10px;margin-top:12px}
+.links a,.ready-link{flex:1;border-radius:9px;background:#ffe0a2;color:#19150e;font-weight:600;text-align:center;padding:11px 0;text-decoration:none}
+.links a+a,.ready-link{display:block;background:#17181b;color:var(--gold);border:1px solid #514938}
+.ready-link{font-size:12px;margin-top:10px}
+.prior-note{margin:6px 0 14px;font-size:13px;color:#cbc6bd}
+.line .side{color:#f4d89d}.line .buy{color:var(--mint)}
+.account .line{padding:0 0 12px}.account .line+.line{padding-top:12px}
+.account .line b{font-size:13px}
 body{border-top:0}
 .account summary,.fold>summary{display:flex;align-items:center;gap:9px}
 .account+.account{border-top:1px solid var(--border)}
@@ -226,21 +241,66 @@ def _holdings(view: dict) -> str:
 
 
 def _morning(view: dict, article: str, history: str) -> str:
-    parts = ['<section><div class="row"><h2>分账户安排</h2><small>点开查看详情</small></div><div class="panel">']
+    if view.get("incomplete"):
+        return '<section class="panel check">计划或明细尚未核齐，请查看最新报告。</section>'
+    active = view.get("ready") or view.get("waiting")
+    heading = "现在可挂" if active else "分账户安排"
+    prompt = "有操作的账户默认展开" if active else "点开查看详情"
+    parts = [f'<section><div class="row"><h2>{heading}</h2><small>{prompt}</small></div><div class="panel">']
     for group in view["accounts"]:
         label = group["label"]
         actions = group["actions"]
-        lines = "".join(f'<b>{escape(line)}</b>' for line in actions)
+        lines = []
+        rows = [r for r in view.get("ready", []) if r["label"] == label]
+        for row in rows:
+            buy = row["side"] == "buy"
+            source = "本户已有可用资金" if buy else "独立卖出"
+            side = "买入" if buy else "卖出"
+            lines.append(f'<div class="line"><div><b>{escape(row["name"])}</b>'
+                         f'<small>{escape(row["trigger"])} {escape(row["price"])} 元 · {source}</small></div>'
+                         f'<b class="side {"buy" if buy else ""}">{side} {int(row["quantity"])} 股</b></div>')
+        if not rows:
+            lines.extend(f'<div class="note">{escape(line)}</div>' for line in actions)
+        lines.extend(f'<div class="note">{escape(line)}</div>' for line in group.get("other", []))
         if group["held"]:
-            lines += "持有 · " + "、".join(escape(name) for name in group["held"])
-        badge = f'{len(actions)} 项安排' if actions else '持有不动'
+            lines.append('<div class="note">持有 · ' + "、".join(escape(name) for name in group["held"]) + '</div>')
+        if not lines:
+            continue
+        badge = f'{len(actions)} 笔可挂' if actions else ('请核对' if group.get("other") else '持有不动')
         parts.append(
-            f'<details class="account"{" open" if actions else ""}><summary>'
+            f'<details class="account"{" open" if actions or group.get("other") else ""}><summary>'
             f'<span class="monogram">{escape(label[:1])}</span><span class="acct">{escape(label)}</span>'
             f'<span class="badge{" action" if actions else ""}">{badge}</span><i class="arrow"></i></summary>'
-            f'<div class="note">{lines}</div></details>'
+            f'{"".join(lines)}</details>'
         )
     parts.append('</div></section>')
+    if active:
+        url = '/?plan_review=' + escape(view["plan_id"])
+        if view["ready"]:
+            parts.append(f'<a class="ready-link" href="{url}">查看、复制或导出可挂清单</a>')
+        if view["waiting"]:
+            title = "等卖出，先别挂" if view["counts"]["wait"] else "条件复核"
+            parts.append(f'<section><div class="row"><h2>{title}</h2><small>不计入合计、复制和导出</small></div>')
+            for w in view["waiting"]:
+                parts.append(f'<div class="panel check"><div class="row"><b>{escape(w["label"])} · {escape(w["name"])}</b>'
+                             f'<small>{escape(w["status"])}</small></div><p>{escape(w["message"])}</p>')
+                if w.get("until"):
+                    parts.append(f'<small>{escape(w["until"])} 截止</small>')
+                detail = f'{url}&amp;item={int(w["id"])}'
+                if w["editable"] and not w.get("satisfied"):
+                    parts.append(f'<div class="links"><a href="{detail}">核对卖出</a>'
+                                 f'<a href="{detail}&amp;skip=1">今天跳过</a></div>')
+                elif w.get("satisfied"):
+                    parts.append(f'<a class="ready-link" href="{detail}">登录查看最新状态</a>')
+                parts.append('</div>')
+            parts.append('</section>')
+    if view.get("prior"):
+        prior = view["prior"]
+        parts.append(f'<details class="panel fold"><summary>昨日对账<small>{escape(prior["summary"])}</small>'
+                     '<i class="arrow"></i></summary>')
+        parts.extend(f'<p class="prior-note">{escape(line)}</p>' for line in prior["lines"])
+        parts.append(f'<article class="report">{history}</article></details>')
+        history = ""
     if view["watches"]:
         parts.append('<section><div class="row"><h2>今日观察价</h2><small>仅供观察</small></div><div class="panel">')
         for watch in view["watches"]:
@@ -259,8 +319,8 @@ def render_plan_report(meta: dict, generated: datetime | None, expires_on: str, 
                        article: str = "", history: str = "", report_css: str = "") -> str:
     morning = "morning" in meta
     view = meta["morning" if morning else "intraday"]
-    title = "早盘计划" if morning else "盘中提醒"
-    time_note = "已生效" if morning else "北京时间"
+    title = ("午盘计划" if view.get("midday") else "早盘计划") if morning else "盘中提醒"
+    time_note = "北京时间" if not morning or view.get("incomplete") else "已生效"
     content = _morning(view, article, history) if morning else _highlights(view) + _holdings(view)
     replay = '<div class="test">测试回放 · 仅展示当时记录</div>' if meta.get("test_replay") else ""
     observed = datetime.strptime(view["observed_at"], "%Y-%m-%d %H:%M")
@@ -272,6 +332,14 @@ def render_plan_report(meta: dict, generated: datetime | None, expires_on: str, 
         cells = "".join(f'<div>{label}<b>{int(stats[key])}</b></div>'
                         for key, label in (("buy", "买入"), ("sell", "卖出"), ("hold", "持有")))
         strip = f'<div class="stats">{cells}</div>'
+        if view.get("counts"):
+            numbers = view["counts"]
+            if view.get("hold_only"):
+                strip = f'<div class="stats"><div class="held-total">{escape(view["holdings"])}</div></div>'
+            else:
+                cells = "".join(f'<div>{label}<b>{int(numbers[key])} 笔</b></div>'
+                                for key, label in (("buy", "现在可买"), ("sell", "现在可卖"), ("wait", "等卖出")))
+                strip = f'<div class="stats order-counts">{cells}</div>'
         url = str(meta.get("plan_url") or "")
         if url.startswith(("https://", "http://")):
             link = (f'<a class="plan-link" href="{escape(url)}">查看计划进度'

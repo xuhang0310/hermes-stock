@@ -126,6 +126,11 @@ def _detail(item: TradePlanItem, distance: float | None) -> str:
 
 def _row(item: TradePlanItem, quote: StockLatestPrice | None, flag: MarketEvent | None = None,
          blocker: str | None = None) -> str:
+    from backend.app.plans.funding import dependent
+    if dependent(item):
+        return (f'<section class="row"><b>{html.escape(item.name or item.symbol)}</b>'
+                f'<p class="dt">先卖后买 · 请登录复核最新状态</p>'
+                f'<a href="/?plan_review={html.escape(item.plan_id)}&amp;item={item.id}">核对卖出</a></section>')
     price = float(quote.price) if quote is not None and quote.price is not None else None
     plan_text = rules.describe_plan(item.action, item.trigger_type, item.trigger_price, item.quantity)
     status_class, status_text = _status(item)
@@ -197,7 +202,8 @@ def render_plan_page(db: Session, row: ReportShare) -> str | None:
     if not items:
         body_groups = '<p class="plan-empty">这份计划没有操作。</p>'
 
-    watched = [item for item in items if _is_watched(item)]
+    from backend.app.plans.funding import dependent
+    watched = [item for item in items if _is_watched(item) and not dependent(item)]
     counts = [(sum(1 for item in watched if item.status == key), key) for key in _SUMMARY_ORDER]
     cells = [(count, _STATUS_LABELS[key]) for count, key in counts if count]
     summary_html = kpi_strip(cells) if cells else ""

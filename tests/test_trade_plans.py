@@ -695,7 +695,7 @@ class ReconcileTests(_PlanCase):
         self._activate("同力天启 22.25元 卖2400股", job_run_id="later")
         self.assertEqual(len(self._tick({SELL_SYMBOL: _quote(22.30)}, datetime(2026, 11, 3, 13))[1]), 1)
 
-    def test_dependent_buy_needs_a_full_sale_and_enough_cash(self) -> None:
+    def test_legacy_free_text_cannot_release_a_buy_on_price_and_balance_alone(self) -> None:
         buy = {"account_id": ACCOUNT, "symbol": BUY_SYMBOL, "action": "buy",
                "trigger_type": "limit", "trigger_price": 19.85, "quantity": 6000,
                "funding_note": "同账户卖完 2400 股，确认现金后再买"}
@@ -707,10 +707,10 @@ class ReconcileTests(_PlanCase):
                 db.get(PositionAccount, ACCOUNT).available_cash = cash
                 db.commit()
             _, posts = self._tick({BUY_SYMBOL: _quote(19.84)}, datetime(2026, 11, 3, 10, minute))
-            self.assertEqual(len(posts), int(minute == 4), (qty, cash))
+            self.assertEqual(len(posts), 0, (qty, cash))
             item = self._items()[1]
             self.assertIsNotNone(item.triggered_at)
-            self.assertEqual(item.notified_at is not None, minute == 4)
+            self.assertIsNone(item.notified_at)
 
     def test_unchanged_midday_version_does_not_repeat_a_sent_price_alert(self) -> None:
         self._plan_ready()
@@ -927,7 +927,12 @@ class PlanPageTests(_PlanCase):
         self.assertIn("default-src 'none'", response.headers["content-security-policy"])
 
     def test_page_escapes_agent_text_and_runs_no_script(self) -> None:
-        page = self._client().get(f"/api/share/{self._share_id(self._ready())}").text
+        url = self._ready()
+        with self.Session() as db:
+            db.scalar(select(TradePlanItem).where(TradePlanItem.action == "hold")).name = "<script>1</script>"
+            db.commit()
+        page = self._client().get(f"/api/share/{self._share_id(url)}").text
+        self.assertNotIn("19.85", page)
         self.assertNotIn("<script", page)
         self.assertIn("&lt;script&gt;", page)
 
@@ -1192,6 +1197,25 @@ class SchedulerIntegrationTests(_PlanCase):
         self.assertNotIn("无需挂单", pushed["card_brief"])
         self.assertEqual(pushed["share"].meta["morning"]["accounts"][0]["actions"], ["同力天启 · 挂 22.18 卖 2,400 股"])
 
+    def test_midday_ready_list_uses_activation_and_excludes_waiting_price(self):
+        noon = datetime(2026, 11, 3, 12, 10)
+        self.clock = service.to_utc(noon.replace(minute=13))
+
+        def saves(snap, question, kwargs):
+            buy = {"account_id": ACCOUNT, "symbol": BUY_SYMBOL, "action": "buy", "trigger_price": 19.9,
+                   "quantity": 300, "funding_sell_no": 1, "buy_before": "14:30", "buy_fee": 5}
+            self.assertTrue(self._save([self._sell(), buy], source="midday", now=noon)["saved"])
+
+        _, _, pushed = self._report(job_key="agent-1-noon", name="午盘挂单调整", now=noon,
+                                    answer="同力天启 22.18元 卖2400股\n兴业银行 19.90元 买300股",
+                                    agent_side_effect=saves)
+        self.assertNotIn("19.90", pushed["content"])
+        self.assertNotIn("19.90", pushed["card_brief"])
+        view = pushed["share"].meta["morning"]
+        self.assertTrue(view["midday"])
+        self.assertEqual(view["counts"], dict(sell=1, buy=0, wait=1))
+        self.assertEqual(view["observed_at"], "2026-11-03 12:13")
+
     def test_morning_snapshot_keeps_watch_prices_out_of_orders_and_prior_receipts_collapsed(self):
         from backend.app.data.share_render import render_share_page
 
@@ -1266,7 +1290,9 @@ class SchedulerIntegrationTests(_PlanCase):
             agent_side_effect=saves_wrong,
         )
         self.assertEqual(len(calls), 2, "只补存一次")
-        self.assertIn("同力天启 限价22.20元 卖2,400\n\n---\n\n有计划和正文对不上", pushed["content"])
+        self.assertIn("有计划和正文对不上", pushed["content"])
+        self.assertIn("待核", pushed["card_brief"])
+        self.assertNotIn("无需挂单", pushed["card_brief"])
         self.assertFalse(self._items()[0].text_matched)
 
     def test_repair_failure_does_not_stop_the_report(self) -> None:

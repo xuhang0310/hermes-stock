@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 import re
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse
 from sqlalchemy.orm import Session
 
@@ -30,6 +30,7 @@ from backend.app.data.share_service import (
     share_status,
 )
 from backend.app.plans.page import render_plan_page
+from backend.app.plans import funding, service
 from backend.app.shadow.page import render_shadow_page
 
 logger = logging.getLogger("hermes.share")
@@ -66,6 +67,41 @@ def _notice(kind: str) -> HTMLResponse:
     return _html_response(render_notice_page(heading, detail), status_code)
 
 
+def _review(db, owner, plan_id, *, buy_id=None, check=None):
+    now = service.beijing_time(service.utc_now())
+    try:
+        if buy_id is not None:
+            funding.record(db, owner, plan_id, buy_id, now, check)
+            db.expire_all()
+        plan, items = funding.load_plan(db, owner, plan_id, now)
+        view = funding.project(db, plan, items, now, private=True)
+        view["as_of"] = now.strftime("%Y-%m-%d %H:%M:%S")
+        return JSONResponse(content=ok(view), headers={"Cache-Control": "private, no-store"})
+    except LookupError as exc:
+        raise HTTPException(404, "计划不存在") from exc
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.get("/api/plans/{plan_id}/review")
+def read_review(plan_id: str, db: Session = Depends(get_db),
+                context: AuthContext = Depends(require_permission("data:read"))):
+    return _review(db, context.user.id, plan_id)
+
+
+@router.post("/api/plans/{plan_id}/review/{buy_id}")
+def update_review(plan_id: str, buy_id: int, check: funding.Check, db: Session = Depends(get_db),
+                  context: AuthContext = Depends(require_permission("data:write"))):
+    return _review(db, context.user.id, plan_id, buy_id=buy_id, check=check)
+
+
+@router.post("/api/plans/{plan_id}/review/{buy_id}/skip")
+def skip_review(plan_id: str, buy_id: int, db: Session = Depends(get_db),
+                context: AuthContext = Depends(require_permission("data:write"))):
+    return _review(db, context.user.id, plan_id, buy_id=buy_id)
+
+
 @router.get("/api/share/{share_id}", include_in_schema=False)
 def share_page(share_id: str, db: Session = Depends(get_db)) -> HTMLResponse:
     row = get_share(db, share_id) if _SHARE_ID.fullmatch(share_id) else None
@@ -83,9 +119,25 @@ def share_page(share_id: str, db: Session = Depends(get_db)) -> HTMLResponse:
         if page is None:
             return _notice("missing")
     else:
+        meta = share_meta(row)
+        morning = meta.get("morning") or {}
+        if (isinstance(morning, dict) and morning.get("v") == 1 and morning.get("headline") == "今日无需挂单"
+                and row.owner_user_id and row.source_ref and row.source_type == "agent_report"
+                and isinstance(morning.get("observed_at"), str) and isinstance(morning.get("accounts"), list)):
+            meta["morning"] = funding.upgrade_hold_snapshot(db, row.owner_user_id, row.source_ref, morning)
+        if (isinstance(morning, dict) and morning.get("plan_id") and not meta.get("test_replay")
+                and row.owner_user_id and (morning.get("waiting") or morning.get("ready"))):
+            now = service.beijing_time(service.utc_now())
+            try:
+                plan, items = funding.load_plan(db, row.owner_user_id, morning["plan_id"], now)
+                current = funding.project(db, plan, items, now)
+                current.update(watches=morning.get("watches", []), midday=morning.get("midday", False))
+                meta["morning"] = current
+            except (LookupError, ValueError):
+                return _html_response(render_notice_page("请查看最新计划", "本版已失效或明细待核，已隐藏操作区。"))
         page = render_share_page(
             title=row.title,
-            meta=share_meta(row),
+            meta=meta,
             content_md=row.content_md,
             expires_on=expires_on_text(row),
         )

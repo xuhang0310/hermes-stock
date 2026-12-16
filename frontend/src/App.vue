@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api, ApiError, getAuthToken, setAuthToken } from './api'
 import AppShell from './components/AppShell.vue'
+import PlanReview from './views/PlanReview.vue'
 import PositionsWorkbench from './components/PositionsWorkbench.vue'
 import AskStockView from './views/AskStockView.vue'
 import DigitalHumanCenter from './views/DigitalHumanCenter.vue'
@@ -96,6 +97,7 @@ const bootstrapping = ref(false)
 const loading = ref(false)
 const loginLoading = ref(false)
 const loginError = ref('')
+const reviewId = new URLSearchParams(window.location.search).get('plan_review')
 const error = ref('')
 const currentUser = ref<UserPayload | null>(null)
 const canViewSettings = computed(
@@ -512,6 +514,7 @@ async function login(payload: { username: string; password: string; remember_me:
     const result = await api.login(payload)
     setAuthToken(result.access_token, result.remember_me)
     currentUser.value = result.user
+    if (reviewId) return
     restorePositionAgentSession()
     await refreshAll()
   } catch (err) {
@@ -545,6 +548,7 @@ async function initialize() {
     for (let attempt = 1; ; attempt++) {
       try {
         currentUser.value = await api.me()
+        if (reviewId) return
         restorePositionAgentSession()
         break
       } catch (err) {
@@ -1260,6 +1264,11 @@ function openAskStock(symbol: string) {
 }
 
 onMounted(() => {
+  if (reviewId) {
+    window.addEventListener('hermes-auth-expired', handleAuthExpired)
+    void initialize()
+    return
+  }
   syncPageFromLocation()
   window.addEventListener('popstate', syncPageFromLocation)
   window.addEventListener('focus', refreshVisibleDashboard)
@@ -1284,6 +1293,7 @@ onBeforeUnmount(() => {
   </div>
 
   <LoginView v-else-if="!currentUser" :loading="loginLoading" :error="loginError" @login="login" />
+  <PlanReview v-else-if="reviewId" :plan-id="reviewId" :key="currentUser.id" />
 
   <AppShell
     v-else

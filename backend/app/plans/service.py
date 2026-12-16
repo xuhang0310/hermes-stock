@@ -75,6 +75,10 @@ SAVE_TRADE_PLAN_SCHEMA = {
                             },
                             "trigger_price": {"type": "number", "description": "计划价；hold 和 cancel 不传。"},
                             "quantity": {"type": "integer", "description": "这一笔的股数；hold 和 cancel 不传。"},
+                            "funding_sell_no": {"type": "integer", "description": "先卖后买时，指定同账户卖单在本次 items 中的序号，从 1 开始。"},
+                            "buy_before": {"type": "string", "description": "条件买单的北京时间截止 HH:MM，未知留空。"},
+                            "buy_fee": {"type": "number", "description": "该笔买入预计总费用（元），没有依据不要填。"},
+                            "prior_sell_id": {"type": "integer", "description": "确实依赖前一交易日未核回款时填原卖单明细 ID。"},
                             "funding_note": {
                                 "type": "string",
                                 "description": "买入要动用当天卖出款时必填，写明用哪笔卖出的钱。",
@@ -102,6 +106,7 @@ SAVE_TRADE_PLAN_SCHEMA = {
 }
 
 PLAN_SAVE_INSTRUCTION = (
+    "先卖后买必须用 funding_sell_no 指定同账户卖单序号，写清 buy_before 和 buy_fee，未知保留待核，别猜。"
     "这份报告是操作计划：写完正文后调用一次 save_trade_plan，把每个账户要做的操作按字段存下来"
     "（拿着不动的也存，action 用 hold），价格和股数要和正文一模一样；工具说哪条不合格，"
     "就按原因把正文和计划一起改好再存。维持原仓用 hold，不能把空清单当作保存成功。系统靠它盯价和对账。"
@@ -288,6 +293,10 @@ def _validate_items(
             "trigger_price": None,
             "quantity": None,
             "funding_note": (str(raw.get("funding_note") or "").strip() or None),
+            "funding_sell_no": raw.get("funding_sell_no"),
+            "buy_before": raw.get("buy_before") or None,
+            "buy_fee": raw.get("buy_fee"),
+            "prior_sell_id": raw.get("prior_sell_id"),
             "hold_reason": raw.get("hold_reason") if action == "hold" and raw.get("hold_reason") in (
                 "主动看好", "条件未到", "资料不足", "原因未登记"
             ) else None,
@@ -363,6 +372,8 @@ def _validate_items(
         item.update(trigger_type=trigger_type, trigger_price=float(trigger_price), quantity=float(quantity))
         cleaned.append(item)
 
+    from backend.app.plans.funding import validate_links
+    issues.extend(validate_links(db, owner_user_id, plan_date, cleaned))
     issues.extend(_cross_item_issues(cleaned, accounts, holdings, same_day=same_day))
     if not issues:
         # 这里才导入：quant_sizes 依赖本模块。其他问题先改好，不然少了的条目会被误报成“没有这只”
@@ -414,7 +425,7 @@ def _cross_item_issues(
         amounts = f"买入合计 {buy_total:,.0f} 元，现金 {cash:,.0f} 元，当天卖出款 {proceeds:,.0f} 元"
         if buy_total > cash + proceeds:
             issues.append(f"账户 {account_id} 的钱不够：{amounts}")
-        elif not any(i["funding_note"] for i in buys):
+        elif not any(i["funding_note"] or i["funding_sell_no"] for i in buys):
             issues.append(f"账户 {account_id} 要动用当天卖出款，买入那条要写明钱从哪来：{amounts}")
     return issues
 
@@ -576,9 +587,10 @@ def repair_question(problem: str, task_name: str, report_text: str) -> str:
 
 
 def _plan_stats(items: list[TradePlanItem]) -> dict[str, int]:
+    from backend.app.plans.funding import dependent
     return {
         "sell": sum(1 for item in items if item.action in rules.SELL_ACTIONS),
-        "buy": sum(1 for item in items if item.action in rules.BUY_ACTIONS),
+        "buy": sum(1 for item in items if item.action in rules.BUY_ACTIONS and not dependent(item)),
         "stop": sum(1 for item in items if item.action == "stop_loss"),
         "hold": sum(1 for item in items if item.action == "hold"),
     }
@@ -688,27 +700,14 @@ def plan_heading(plan: TradePlan, items: list[TradePlanItem]) -> dict[str, str]:
 
 def morning_report_view(db: Session, plan: TradePlan, items: list[TradePlanItem], text: str) -> dict:
     """只从本报告已核对的计划生成分账户安排。独立的观察价表只供展示。"""
-    if (plan.source != "premarket" or not plan.activated_at or not items
-            or any(i.owner_user_id != plan.owner_user_id or i.plan_id != plan.plan_id or not i.text_matched
-                   or i.action not in rules.ACTION_LABELS or i.valid_until < plan.plan_date for i in items)):
-        return {}
-    ids = {i.account_id for i in items}
-    labels = account_labels(db, ids, owner_user_id=plan.owner_user_id)
-    groups = {}
-    for item in items:
-        group = groups.setdefault(item.account_id, {"label": labels[item.account_id], "actions": [], "held": []})
-        name = item.name or item.symbol
-        if item.action == "hold":
-            group["held"].append(name)
-        else:
-            desc = rules.describe_plan(item.action, item.trigger_type, item.trigger_price, item.quantity)
-            blocker = funding_blocker(db, item, items)
-            if blocker:
-                desc = f"{blocker} · {desc}"
-            group["actions"].append(f"{name} · {desc}")
-    view = plan_heading(plan, items)
-    view.update(v=1, observed_at=beijing_time(plan.activated_at).strftime("%Y-%m-%d %H:%M"),
-                accounts=list(groups.values()), watches=_observation_rows(text, items))
+    from backend.app.plans.funding import pending_view, project
+    observed = beijing_time(plan.activated_at) or beijing_time(utc_now())
+    if plan.source != "premarket" or not plan.activated_at:
+        return dict(pending_view(), observed_at=observed.strftime("%Y-%m-%d %H:%M"))
+    view = project(db, plan, items, observed)
+    view["observed_at"] = observed.strftime("%Y-%m-%d %H:%M")
+    if not view.get("incomplete"):
+        view["watches"] = _observation_rows(text, items)
     return view
 
 
@@ -741,6 +740,8 @@ def plan_card_brief(view: dict, changes: list[str] | None = None) -> str:
     """头部仅展示已核对的计划，整行截取避免截掉条件。"""
     if changes is None:
         changes = [f"{g['label']} · {line}" for g in view["accounts"] for line in g["actions"]]
+        changes.extend(f"{g['label']} · {line}" for g in view["accounts"] for line in g.get("other", []))
+        changes.extend(f"{w['label']} · {w['name']} · {w['status']}" for w in view.get("waiting", []))
         if view["watches"]:
             changes.append("仅观察 · " + "、".join(f"{w['name']} {w['price']} 元" for w in view["watches"]))
     brief = f"**{view['headline']}**\n{view['caption']}"
@@ -804,20 +805,19 @@ def _derive_status(item: TradePlanItem, plan: TradePlan, now: datetime) -> str:
 
 
 def funding_blocker(db: Session, item: TradePlanItem, items: list[TradePlanItem]) -> str | None:
-    """资金说明是文字，不能猜测是哪笔卖出或跨账户挪用。无法细分时按同账户全部卖出核实。"""
+    """独立买入只占用本户现有资金，先卖后买走指定卖单核对，不从文字猜测资金来源。"""
     if item.action not in rules.BUY_ACTIONS or item.status in {"executed", "superseded", "expired"}:
         return None
     account = db.get(PositionAccount, item.account_id) if item.account_id is not None else None
     if not account or account.owner_user_id != item.owner_user_id or account.status != "active":
         return "账户状态待核"
     group = [i for i in items if i.account_id == item.account_id and i.plan_id == item.plan_id]
-    sells = [i for i in group if i.action in rules.SELL_ACTIONS]
     buys = [i for i in group if i.action in rules.BUY_ACTIONS]
-    needed = sum(max(0, (i.quantity or 0) - (i.executed_qty or 0)) * (i.trigger_price or 0) for i in buys)
+    from backend.app.plans.funding import dependent, _cost
+    needed = sum(float(_cost(i)) for i in buys if not dependent(i) and not i.executed_qty and i.quantity and i.trigger_price)
     issues = []
-    if item.funding_note:
-        if not sells or any(not i.text_matched or not i.quantity or (i.executed_qty or 0) < i.quantity for i in sells):
-            issues.append("前置卖出未确认全部成交")
+    if dependent(item):
+        return "前置卖出、扣费后回款和买单状态须单独复核"
     if account.cash_unverified or account.available_cash is None or account.available_cash + 0.005 < needed:
         issues.append("同账户可用资金待核或不足")
     return "，".join(issues) or None

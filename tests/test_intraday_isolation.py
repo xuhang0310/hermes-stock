@@ -63,6 +63,10 @@ class IntradayTests(_PlanCase):
         self.prices = {SELL_SYMBOL: (22.1, 0.3), BUY_SYMBOL: (15.2, -0.1)}
         self.sequence = 0
 
+    def _plan_ready(self):
+        # 本组有两笔持仓，第二笔也必须在计划里明确持有。
+        super()._plan_ready([self._sell(), {"account_id": ACCOUNT, "symbol": BUY_SYMBOL, "action": "hold"}])
+
     def fire(self, now=START, *, reply="[0]", quotes=None):
         self.sequence += 1
         self.market.return_value = {"quotes": quotes if quotes is not None else {
@@ -82,9 +86,9 @@ class IntradayTests(_PlanCase):
         _, kw = self.pushes[-1]
         self.assertEqual(kw["card_template"], "grey")
         self.assertEqual(kw["share"].button_text, "查看盘中详情")
-        self.assertIn("1 条价格条件", kw["card_brief"])
+        self.assertIn("现在可挂1笔", kw["card_brief"])
         page = self._page()
-        for text in ("史璟轩", "data:image/png;base64,", "09:35 北京时间", "早盘版", "1 条价格条件",
+        for text in ("史璟轩", "data:image/png;base64,", "09:35 北京时间", "现在可挂1笔",
                      "本轮提醒", "22.18", "查看计划进度", kw["share"].meta["plan_url"], "较昨收",
                      "1 涨", "1 跌", "链接有效期至 2026-12-31"):
             self.assertIn(text, page)
@@ -215,7 +219,8 @@ class IntradayTests(_PlanCase):
             item.funding_note = self.old_text
             db.commit()
         result = self.fire()
-        self.assertIn("前置卖出未确认全部成交", result.answer)
+        self.assertNotIn("22.18", result.answer)
+        self.assertIn("现在可挂0笔", self.pushes[-1][1]["card_brief"])
         self.assertNotIn(self.old_text, result.answer)
         self.assertNotIn(self.old_text, str(self.llm.call_args))
         with self.Session() as db:
@@ -303,7 +308,7 @@ class IntradayTests(_PlanCase):
             page = self._page()
             self.assertIn("今日无需挂单", page)
             self.assertIn("3 个账户全部持有 · " + ("早盘版" if src == "premarket" else "午盘版"), page)
-            self.assertIn("持有<b>22</b>", page)
+            self.assertIn("持仓22项（11只股票）", page)
             self.assertIn("11 只 · ", page)
             self.assertIn(row["time"] + " 北京时间", page)
             self.assertNotRegex(page, "卖单|回款|待核|全成|99[.]98")
