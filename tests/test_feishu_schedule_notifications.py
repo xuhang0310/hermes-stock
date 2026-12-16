@@ -154,11 +154,21 @@ class DefaultJobOwnershipMigrationTests(unittest.TestCase):
 
 
 class FeishuCardTests(unittest.TestCase):
-    def test_intraday_brief_only_sends_changes_and_reasons(self):
-        from backend.app.scheduler.rhythm_scheduler import _intraday_brief
-        self.assertEqual(_intraday_brief("**变化：**甲已触价\n原因：行情更新，回报待核\n\n附录\n旧清单"),
-                         "变化：甲已触价\n原因：行情更新，回报待核")
-        self.assertIn("待核", _intraday_brief("没有可信对比"))
+    def test_intraday_brief_only_accepts_verified_market_indices(self):
+        from backend.app.plans.intraday import _focus
+
+        changes = [{"symbol": "600001.SH", "change_pct": 1}, {"symbol": "600002.SH", "change_pct": 2}]
+        for value, expected in (("[0]", ["600001.SH"]), ("[1,0]", ["600002.SH", "600001.SH"]),
+                                ("[0,99]", None), ("[true]", None), ('[0,"昨天的卖单"]', None),
+                                ("变化：已触价\\n原因：旧卖单回款待核", None)):
+            with self.subTest(value=value), patch("backend.app.plans.intraday.active_llm_config",
+                                                   return_value={"model": "default"}), patch(
+                "backend.app.plans.intraday.chat_completion",
+                return_value={"choices": [{"message": {"content": value}}]},
+            ):
+                selected, model = _focus(changes)
+                self.assertEqual(selected, expected or ["600002.SH", "600001.SH"])
+                self.assertEqual(model, "default" if expected else None)
 
     def test_signature_matches_feishu_java_example_algorithm(self) -> None:
         self.assertEqual(

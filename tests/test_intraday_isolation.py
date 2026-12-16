@@ -1,0 +1,254 @@
+"""离线回放。行情、默认模型和飞书都有本地替身，不读取线上工作区。"""
+import json
+import tempfile
+from datetime import datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from sqlalchemy import select
+
+from backend.app.core.models import (
+    AgentReport, DigitalHumanProfile, Instrument, IntradaySnapshot, PositionAccount, PositionHoldingSnapshot,
+    TradePlan, TradePlanItem, User,
+)
+from backend.app.plans import intraday
+from backend.app.scheduler import rhythm_scheduler as scheduler
+from tests.test_trade_plans import ACCOUNT, BUY_SYMBOL, OWNER, SELL_SYMBOL, _PlanCase
+
+START = datetime(2026, 11, 3, 9, 35)
+
+
+class IntradayTests(_PlanCase):
+    def setUp(self):
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.pushes = []
+        self.old_text = "昨天两笔卖单是否全部成交，回款待核"
+        self.snap = dict(owner_user_id=OWNER, name="上午盘中短提醒", job_key="agent-1-x",
+                         digital_human_code="market-sentinel", push_channel_key="feishu-daily",
+                         prompt_template=self.old_text + "，读取历史计划和上轮报告")
+        with self.Session() as db:
+            db.add(DigitalHumanProfile(code="market-sentinel", name="哨兵", description="", system_prompt=self.old_text,
+                                       quick_prompts_json="[]"))
+            db.add(self._snapshot(BUY_SYMBOL, 100))
+            db.commit()
+
+        def mock(target, **kwargs):
+            p = patch(target, **kwargs)
+            self.addCleanup(p.stop)
+            return p.start()
+
+        mock("backend.app.scheduler.rhythm_scheduler.SessionLocal", new=self.Session)
+        mock("backend.app.scheduler.rhythm_scheduler._log")
+        self.agent = mock("backend.app.scheduler.rhythm_scheduler._run_scheduled_agent",
+                          side_effect=AssertionError("不得进入通用工具循环"))
+        self.read_file = mock("backend.app.skills.agent_workspace.ws_read_file",
+                              side_effect=AssertionError("不得读取报告"))
+        mock("backend.app.skills.agent_workspace._WORKSPACE_ROOT", new=self.root)
+        mock("backend.app.skills.agent_workspace._audit")
+        mock("backend.app.plans.intraday.active_llm_config", return_value={"model": "default"})
+        self.llm = mock("backend.app.plans.intraday.chat_completion")
+        self.market = mock("backend.app.plans.intraday.get_realtime_quotes")
+        self.status = "sent"
+
+        def send(session, channel, title, content, **kw):
+            self.pushes.append((content, kw))
+            return SimpleNamespace(id=len(self.pushes), status=self.status, error=None)
+
+        mock("backend.app.scheduler.rhythm_scheduler.send_feishu", side_effect=send)
+        self.prices = {SELL_SYMBOL: (22.1, 0.3), BUY_SYMBOL: (15.2, -0.1)}
+        self.sequence = 0
+
+    def fire(self, now=START, *, reply="[0]", quotes=None):
+        self.sequence += 1
+        self.market.return_value = {"quotes": quotes if quotes is not None else {
+            s: dict(trade_date=now.strftime("%Y%m%d"), price=p, pct_chg=pct, is_realtime=True)
+            for s, (p, pct) in self.prices.items()}}
+        self.llm.return_value = {"choices": [{"message": {"content": reply}}]}
+        return scheduler._run_agent_report(self.snap, now, f"test-{self.sequence}")
+
+    def test_same_quote_does_not_resend_but_new_receipt_does(self):
+        self._plan_ready()
+        self.fire()
+        self.assertIn("22.18", self.pushes[-1][1]["card_brief"])
+        self.fire(START + timedelta(minutes=1))
+        self.assertEqual(len(self.pushes), 1)
+        with self.Session() as db:
+            item = db.scalar(select(TradePlanItem))
+            item.triggered_at, item.status = START - timedelta(hours=8), "triggered"
+            db.commit()
+        self.fire(START + timedelta(minutes=2))
+        self.assertIn("成交回报待核", self.pushes[-1][1]["card_brief"])
+        self.prices[SELL_SYMBOL] = (22.2, 0.7)
+        self.fire(START + timedelta(minutes=3))
+        self.assertNotIn("成交回报待核", self.pushes[-1][1]["card_brief"])
+        with self.Session() as db:
+            item = db.scalar(select(TradePlanItem))
+            item.status, item.executed_qty = "partially_executed", 100
+            db.commit()
+        self.fire(START + timedelta(minutes=4))
+        self.assertIn("余量待核", self.pushes[-1][1]["card_brief"])
+        self.assertEqual(len(self.pushes), 4)
+
+    def test_disabled_missing_owner_and_delayed_requests_fail_closed(self):
+        self.fire()
+        with self.assertRaises(RuntimeError):
+            self.fire(START - timedelta(minutes=1))
+        with self.Session() as db:
+            db.get(User, OWNER).is_enabled = False
+            db.commit()
+        with self.assertRaises(RuntimeError):
+            self.fire()
+        self.snap["owner_user_id"] = None
+        with self.assertRaises(RuntimeError):
+            self.fire()
+        self.assertEqual(len(self.pushes), 1)
+
+    def test_failed_or_skipped_delivery_is_not_a_baseline(self):
+        self.status = "failed"
+        self.assertTrue(self.fire().push_error)
+        self.status = "skipped"
+        self.fire()
+        with self.Session() as db:
+            self.assertIsNone(db.scalar(select(IntradaySnapshot)))
+        self.status = "sent"
+        self.fire()
+        self.assertEqual(len(self.pushes), 3)
+        self.assertIn("今日生效计划暂不可用", self.pushes[-1][1]["card_brief"])
+
+    def test_other_day_other_owner_and_stale_quote_are_not_used(self):
+        self._plan_ready()
+        with self.Session() as db:
+            db.add(IntradaySnapshot(owner_user_id=OWNER+1, trade_date="2026-11-04", observed_at=START,
+                                    report_id="private", state_json="not readable"))
+            db.commit()
+        self.fire()
+        r = self.fire(START + timedelta(days=1), quotes=self.market.return_value["quotes"])
+        self.assertNotIn("22.18", r.answer)
+        self.assertNotIn("无需挂单", r.answer)
+        self.assertNotIn("plan_url", self.pushes[-1][1]["share"].meta)
+        self.assertIn("暂缺", self.pushes[-1][1]["card_brief"])
+
+    def test_plan_changed_while_model_was_running(self):
+        self._plan_ready()
+
+        def replace(*args, **kw):
+            with self.Session() as db:
+                db.scalar(select(TradePlan)).status = "superseded"
+                db.commit()
+            return {"choices": [{"message": {"content": "[0]"}}]}
+
+        self.llm.side_effect = replace
+        self.assertNotIn("22.18", self.fire().answer)
+        self.assertNotIn("plan_url", self.pushes[-1][1]["share"].meta)
+
+    def test_conditions_only_come_from_current_items(self):
+        self._plan_ready()
+        with self.Session() as db:
+            item = db.scalar(select(TradePlanItem))
+            item.action = "add"
+            item.funding_note = self.old_text
+            db.commit()
+        result = self.fire()
+        self.assertIn("前置卖出未确认全部成交", result.answer)
+        self.assertNotIn(self.old_text, result.answer)
+        self.assertNotIn(self.old_text, str(self.llm.call_args))
+        with self.Session() as db:
+            db.scalar(select(TradePlanItem)).text_matched = False
+            db.commit()
+        result = self.fire(START + timedelta(minutes=2))
+        self.assertNotIn("22.18", result.answer)
+        self.assertNotIn("plan_url", self.pushes[-1][1]["share"].meta)
+        self.assertIn("不完整", result.answer)
+
+    def test_market_fallback_does_not_reopen_agent_or_use_raw_template(self):
+        self.llm.side_effect = TimeoutError()
+        result = self.fire()
+        self.assertIn("22.1", result.answer)
+        self.assertNotIn(self.old_text, result.answer)
+        self.agent.assert_not_called()
+        self.read_file.assert_not_called()
+
+    def test_replay_eight_rounds(self):
+        rounds = []
+        for n, at in enumerate(["09:35", "10:05", "10:35", "11:05", "13:05", "13:35", "14:05", "14:35"]):
+            quotes = {f"60{i:04d}.SH": [10 + i + n / 10, n / 10] for i in range(1, 12)}
+            items = [[1 + i % 3, symbol, "hold", None, False, True]
+                     for i, symbol in enumerate(list(quotes) * 2)]
+            rounds.append(dict(time=at, quotes=quotes, items=items, source="premarket" if n < 4 else "midday",
+                               prior=("昨" if n < 4 else "") + "卖单是否全成、回款是否可用均待核"))
+        self.replay(rounds)
+
+    def replay(self, rounds, *, inject=True):
+        """测试也可传入本地脱敏记录。每次用历史错误句作为模型输出，检查所有发布出口。"""
+        day = "2026-12-16"
+        folder = self.root / "users" / str(OWNER) / "notes" / "reviews" / day
+        folder.mkdir(parents=True)
+        for file in ("premarket.md", "midday.md"):
+            (folder / file).write_text(self.old_text, encoding="utf-8")
+        with self.Session() as db:
+            for holding in db.scalars(select(PositionHoldingSnapshot)):
+                holding.status = "closed"
+            for account in (101, 102, 103):
+                db.add(PositionAccount(id=account, owner_user_id=OWNER, broker_name=f"测试{account}"))
+            for s in rounds[0]["quotes"]:
+                db.add(Instrument(symbol=s, name="样本"+s[4:6], market="SH", type="stock"))
+            for acct, symbol, *_ in rounds[0]["items"]:
+                db.add(PositionHoldingSnapshot(owner_user_id=OWNER, account_id=100+acct, symbol=symbol,
+                                                position_quantity=100, source_type="manual", status="open"))
+            db.add(TradePlan(plan_id="previous", owner_user_id=OWNER, plan_date="2026-12-15",
+                             source="midday", job_run_id="prior", status="active", activated_at=START))
+            db.add(TradePlanItem(plan_id="previous", owner_user_id=OWNER, account_id=101, symbol="600001.SH",
+                                 action="reduce", trigger_price=99.98, quantity=700, valid_until="2026-12-15"))
+            db.commit()
+        prior = None
+        last_prices = {}
+        for row in rounds:
+            now = datetime.fromisoformat(day+"T"+row["time"])
+            src = row["source"]
+            if src != prior:
+                with self.Session() as db:
+                    if prior:
+                        db.get(TradePlan, prior).status = "superseded"
+                    db.add(TradePlan(plan_id=src, owner_user_id=OWNER, plan_date=day, source=src, job_run_id=src,
+                                     status="active", activated_at=now-timedelta(hours=8, minutes=1)))
+                    for acct, symbol, action, price, funding, matched in row["items"]:
+                        db.add(TradePlanItem(plan_id=src, owner_user_id=OWNER, account_id=100+acct, symbol=symbol,
+                                             action=action, trigger_price=price, text_matched=matched, valid_until=day,
+                                             funding_note=self.old_text if funding else None))
+                    db.commit()
+                prior = src
+            self.snap.update(name=("上午" if src == "premarket" else "下午")+"盘中短提醒", job_key=src+"-intraday")
+            self.prices = row["quotes"]
+            self.assertIn("卖单", row["prior"])
+            result = self.fire(now, reply=row["prior"] if inject else "[0,1]")
+            self.assertEqual(self.llm.call_count, self.sequence)
+            self.assertEqual(len(self.pushes), self.sequence)
+            args, kwargs = self.llm.call_args
+            self.assertIsNone(kwargs["tools"])
+            passed = json.loads(args[0][1]["content"])
+            self.assertEqual({item["symbol"] for item in passed},
+                             {s for s, (p, _) in self.prices.items() if last_prices.get(s) != p})
+            self.assertEqual(result.answer.count("（60"), 11)
+            last_prices = {s: p for s, (p, _) in self.prices.items()}
+            self.assertNotRegex(str(args), "卖单|回款|待核|读取历史|premarket|midday|账户")
+            self.assertIn(src[:8], result.answer)
+            self.assertEqual(self.pushes[-1][1]["owner_user_id"], OWNER)
+            self.assertLessEqual(len(self.pushes[-1][1]["card_brief"]), 300)
+            with self.Session() as db:
+                report = db.scalar(select(AgentReport).where(AgentReport.report_id == result.report_id))
+                self.assertEqual(report.content, result.answer)
+                self.assertEqual(report.model_name, None if inject else "default")
+                snapshot = db.get(IntradaySnapshot, (OWNER, day))
+                self.assertEqual(json.loads(snapshot.state_json)["plan_id"], src)
+            self.assertEqual(self.pushes[-1][0], result.answer)
+            saved = (folder / f"intraday-{row['time']}.md").read_text(encoding="utf-8")
+            self.assertIn("无需挂单", saved)
+            self.assertNotRegex(result.answer + self.pushes[-1][1]["card_brief"] + saved,
+                                "卖单|回款|待核|卖出|全成|99.98")
+        self.assertEqual(len(self.pushes), 8)
+        self.agent.assert_not_called()
+        self.read_file.assert_not_called()

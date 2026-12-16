@@ -663,7 +663,7 @@ def activate_for_report(
     return ActivationResult(note=note, plan_url=plan_url, plan_id=plan.plan_id, stats=_plan_stats(items))
 
 
-def current_plan_meta(db: Session, owner_user_id: int, today: str) -> dict[str, Any]:
+def current_plan_meta(db: Session, owner_user_id: int, today: str, *, plan_id: str | None = None) -> dict[str, Any]:
     """盘中提醒这类不出计划的报告也带上今天的计划入口和笔数；今天没有已生效的计划就返回空。"""
     plan = db.scalar(
         select(TradePlan)
@@ -675,7 +675,9 @@ def current_plan_meta(db: Session, owner_user_id: int, today: str) -> dict[str, 
         .order_by(TradePlan.activated_at.desc())
         .limit(1)
     )
-    share_id = plan_share_id(db, plan.plan_id) if plan is not None else None
+    if plan is None or (plan_id is not None and plan.plan_id != plan_id):
+        return {}
+    share_id = plan_share_id(db, plan.plan_id)
     if not share_id:
         return {}
     return {"plan_url": share_url(share_id), "plan_stats": _plan_stats(plan_items(db, plan.plan_id))}

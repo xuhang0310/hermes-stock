@@ -2,6 +2,11 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+### 2026-12-16 盘中短提醒
+
+- 盘中短提醒经 `plans/intraday.py` 单独生成。禁止把任务模板、工作区文件、自由文本、历史会话或通用工具交给这一轮模型。只允许默认模型选择当日行情变化的下标，程序根据生效计划生成所有操作和回报文字。
+- `intraday_snapshots` 只记录本人同日上次发送成功的对照。报告仍归档给晚报使用。改动前先看 `docs/quant-order-plan.md`，回归运行 `python -m unittest tests.test_intraday_isolation tests.test_trade_plans tests.test_feishu_schedule_notifications`。
+
 ### 2026-12-15 工作台、复盘和来源核对
 
 - 接口按写入来源标时区。MySQL 的 NOW() 和交易所当地时间是北京时间，实际成交、计划激活和触价记录用 UTC。不要整库平移时间。工作台按交易日显示指数日线，风险统计只计最近 24 小时的正式记录。

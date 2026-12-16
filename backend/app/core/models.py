@@ -2250,6 +2250,17 @@ class TechSignalRecord(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
 
 
+class IntradaySnapshot(Base):
+    """盘中上次成功推送的结构化对照，按用户、北京交易日隔离。"""
+    __tablename__ = "intraday_snapshots"
+
+    owner_user_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    trade_date: Mapped[str] = mapped_column(String(10), primary_key=True)
+    observed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    report_id: Mapped[str] = mapped_column(String(120), nullable=False)
+    state_json: Mapped[str] = mapped_column(LONG_TEXT, nullable=False)
+
+
 class TradePlan(Base):
     """一份操作计划（早盘、午盘、晚间、周、月、选股）。
 

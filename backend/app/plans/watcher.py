@@ -129,6 +129,9 @@ def _send_due_alerts(quotes: dict[str, dict[str, Any]], now: datetime, *, sessio
     now_utc = to_utc(now)
     sent = 0
     with session_factory() as db:
+        current_ids = {p.plan_id for p in _current_plans(db, now.date().isoformat()).values()}
+        if not current_ids:
+            return 0
         rows = db.execute(
             select(TradePlanItem, TradePlan)
             .join(TradePlan, TradePlan.plan_id == TradePlanItem.plan_id)
@@ -137,6 +140,9 @@ def _send_due_alerts(quotes: dict[str, dict[str, Any]], now: datetime, *, sessio
                 TradePlanItem.triggered_at >= now_utc - _NOTIFY_RETRY_WINDOW,
                 TradePlanItem.notified_at.is_(None),
                 TradePlanItem.status == "triggered",
+                TradePlanItem.plan_id.in_(current_ids),
+                TradePlanItem.owner_user_id == TradePlan.owner_user_id,
+                TradePlanItem.text_matched.is_(True),
                 TradePlanItem.valid_until >= now.date().isoformat(),
                 TradePlan.status == "active",
             )
@@ -151,7 +157,10 @@ def _send_due_alerts(quotes: dict[str, dict[str, Any]], now: datetime, *, sessio
                 continue
             # 重跑或午盘沿用同一天的条件，不再次推送。不同账户、方向或改价、改量仍独立提醒。
             prior = db.scalar(
-                select(TradePlanItem.notified_at).where(
+                select(TradePlanItem.notified_at).join(TradePlan, TradePlan.plan_id == TradePlanItem.plan_id).where(
+                    # 无通道版本的时间只表示停止重试，不能抵消后来恢复通道的首次通知。
+                    TradePlan.push_channel_key.is_not(None),
+                    TradePlan.push_channel_key != "",
                     TradePlanItem.owner_user_id == item.owner_user_id,
                     TradePlanItem.account_id == item.account_id,
                     TradePlanItem.plan_id != item.plan_id,

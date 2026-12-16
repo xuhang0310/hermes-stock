@@ -640,6 +640,19 @@ class WatcherTests(_PlanCase):
         self.assertEqual(outcome["alerts_sent"], 0)
         self.assertEqual(calls, [])
 
+    def test_unconfigured_morning_does_not_suppress_midday_notification(self):
+        self._plan_ready()
+        with self.Session() as db:
+            db.scalar(select(TradePlan)).push_channel_key = None
+            db.commit()
+        _, morning = self._tick({SELL_SYMBOL: _quote(22.2)}, datetime(2026, 11, 3, 9, 47))
+        self.clock = BEIJING_1210
+        self._save([self._sell()], job_run_id="job-2", source="midday", now=datetime(2026, 11, 3, 12, 10))
+        self._activate("同力天启 22.18元 卖2400股", job_run_id="job-2")
+        _, afternoon = self._tick({SELL_SYMBOL: _quote(22.2)}, datetime(2026, 11, 3, 13, 5))
+        _, repeat = self._tick({SELL_SYMBOL: _quote(22.2)}, datetime(2026, 11, 3, 13, 6))
+        self.assertEqual([len(morning), len(afternoon), len(repeat)], [0, 1, 0])
+
     def test_no_channel_means_no_push_and_no_retry(self) -> None:
         self._plan_ready()
         with self.Session() as db:
@@ -988,6 +1001,13 @@ class SchedulerIntegrationTests(_PlanCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.workspace = Path(temp.name)
+        from backend.app.core.models import DigitalHumanProfile
+        with self.Session() as db:
+            db.add(DigitalHumanProfile(code="stock-pm", name="调度", description="", system_prompt="", quick_prompts_json="[]"))
+            db.commit()
+        market = patch("backend.app.plans.intraday.get_realtime_quotes", return_value={"quotes": {}})
+        market.start()
+        self.addCleanup(market.stop)
         root = patch("backend.app.skills.agent_workspace._WORKSPACE_ROOT", self.workspace)
         root.start()
         self.addCleanup(root.stop)
@@ -1097,7 +1117,7 @@ class SchedulerIntegrationTests(_PlanCase):
         return result, calls, pushed
 
     def test_non_plan_jobs_are_unchanged(self) -> None:
-        _, calls, pushed = self._report(job_key="agent-1-x", name="下午盘中短提醒", answer="短提醒")
+        _, calls, pushed = self._report(job_key="agent-1-x", name="行业研究", answer="短提醒")
         snap, question, kwargs = calls[0]
         self.assertNotIn("trade_plan_source", snap)
         self.assertNotIn("save_trade_plan", question)

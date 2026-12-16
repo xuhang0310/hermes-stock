@@ -33,6 +33,7 @@ from backend.app.agent_runtime.profile_access import target_roles_allow
 from backend.app.ai.plain_rewrite import rewrite_plain
 from backend.app.data.share_service import ShareSpec, create_share_link
 from backend.app.feishu.feishu import SKIPPED, send_feishu
+from backend.app.plans import intraday
 from backend.app.plans.rules import MARKET_CLOSE, plan_source_for_job, report_prompt
 from backend.app.plans.reports import ReportResult, archive_report, plan_context
 from backend.app.plans.service import (
@@ -385,6 +386,31 @@ def _build_digital_human_context(code: str | None) -> str | None:
         )
 
 
+def _scheduled_identity(db, snap):
+    profile = db.scalar(
+        select(DigitalHumanProfile)
+        .where(
+            DigitalHumanProfile.code == snap["digital_human_code"],
+            DigitalHumanProfile.status == "enabled",
+        )
+        .limit(1)
+    )
+    if profile is None:
+        raise RuntimeError("Scheduled digital human does not exist or is disabled.")
+    owner = db.get(User, snap.get("owner_user_id")) if snap.get("owner_user_id") else None
+    if snap.get("owner_user_id") and (owner is None or not owner.is_enabled):
+        raise RuntimeError("The scheduled Agent owner is missing or disabled.")
+    if owner is None:
+        owner = db.scalar(
+            select(User).where(User.is_enabled.is_(True)).order_by(User.id).limit(1)
+        )
+    if owner is None:
+        raise RuntimeError("No enabled user can own the scheduled Agent session.")
+    if not target_roles_allow(profile.target_roles, owner.role):
+        raise RuntimeError("The scheduled Agent is not available to its owner role.")
+    return profile, owner
+
+
 def _run_scheduled_agent(
     snap: dict,
     question: str,
@@ -395,27 +421,7 @@ def _run_scheduled_agent(
     """跑一次定时 Agent。传 repair_timeout_seconds 表示这是报告定稿后的补存计划，不是主运行。"""
     is_repair = repair_timeout_seconds is not None
     with SessionLocal() as db:
-        profile = db.scalar(
-            select(DigitalHumanProfile)
-            .where(
-                DigitalHumanProfile.code == snap["digital_human_code"],
-                DigitalHumanProfile.status == "enabled",
-            )
-            .limit(1)
-        )
-        if profile is None:
-            raise RuntimeError("Scheduled digital human does not exist or is disabled.")
-        owner = db.get(User, snap.get("owner_user_id")) if snap.get("owner_user_id") else None
-        if snap.get("owner_user_id") and (owner is None or not owner.is_enabled):
-            raise RuntimeError("The scheduled Agent owner is missing or disabled.")
-        if owner is None:
-            owner = db.scalar(
-                select(User).where(User.is_enabled.is_(True)).order_by(User.id).limit(1)
-            )
-        if owner is None:
-            raise RuntimeError("No enabled user can own the scheduled Agent session.")
-        if not target_roles_allow(profile.target_roles, owner.role):
-            raise RuntimeError("The scheduled Agent is not available to its owner role.")
+        profile, owner = _scheduled_identity(db, snap)
         chat_session = db.scalar(
             select(AiChatSession)
             .where(
@@ -658,42 +664,36 @@ def _finish_trade_plan(
         return ActivationResult(note="这份清单的计划没能生效，这次不会有到价提醒。")
 
 
-def _intraday_brief(answer: str) -> str:
-    """只摘取哨兵明确标注的变化和原因，不把格式不符误读成没有变化。"""
-    lines = []
-    for raw in answer.splitlines():
-        line = raw.replace("**", "").lstrip(" #>-*•").strip()
-        if re.match(r"^(变化|原因)[：:]\s*\S", line):
-            lines.append(line)
-    if not lines or not lines[0].startswith("变化"):
-        return "变化待核，请查看本次报告。"
-    if not any(line.startswith("原因") for line in lines) and not re.search("无新增变化|暂无变化|原因[：:]", lines[0]):
-        lines.append("原因待核")
-    return "\n".join(lines)
-
-
 def _run_agent_report(
     snap: dict,
     now: datetime,
     job_run_id: str,
 ) -> ReportResult:
+    if intraday.is_intraday(snap):
+        owner = snap.get("owner_user_id")
+        if not owner:
+            raise RuntimeError("盘中提醒必须指定所属用户")
+        with intraday.lock_for(owner):
+            with SessionLocal() as db:
+                _scheduled_identity(db, snap)
+            bulletin = intraday.build(SessionLocal, owner, now)
+            return _publish_report(snap, now, job_run_id, bulletin.body, bulletin.model, [], bulletin=bulletin)
+
     plan_source = plan_source_for_job(snap.get("job_key"), snap.get("name"))
     if plan_source:
         snap = {**snap, "trade_plan_source": plan_source}
     question = report_prompt(_render(snap["prompt_template"], now) or snap["name"])
     question = f"{question}\n\n执行约束：{_scheduled_execution_constraints(str(snap['job_key']), plan_source)}"
-    intraday = not plan_source and bool(re.search(r"盘中|短提醒|哨兵|sentinel|intraday",
-                                               f"{snap['name']} {snap['job_key']}", re.I))
-    if intraday:
-        question += ("\n只报与上次相比的新变化及原因，逐行以“变化：”和“原因：”开头，合计不超过180字。"
-                     "保留风险和待核条件，不重列原计划。确实无变化写“变化：无新增变化”，缺少对照写“变化：待核”并解释。")
+    if plan_source in {"premarket", "midday"}:
+        question += ("\n只列计划日的安排。上个交易日未续挂的卖出、历史回报和回款核对留给晚报，"
+                     "不得作为今天的条件或待办。明确区分观察价和当日有效计划。")
     if plan_source:
         question += "\n定稿报告与版本由系统自动归档，不要自行写入或覆盖报告文件，仍须调用 save_trade_plan。"
         question += "\n对 hold 条目，按原意填 hold_reason（主动看好、条件未到、资料不足），不能确定则填原因未登记。"
-    if plan_source or intraday or "提醒" in snap["name"]:
+    if plan_source or "提醒" in snap["name"]:
         question += ("\n成交核对规则优先于模板：触价不等于成交。无回报标待核，部分成交列实际数量。"
                      "依赖卖出款时，前笔全额成交和同账户现金可用必须分别核实，缺一项标条件待核。")
-    if snap.get("owner_user_id") and (plan_source in {"midday", "evening"} or intraday or "提醒" in snap["name"]):
+    if snap.get("owner_user_id") and (plan_source in {"midday", "evening"} or "提醒" in snap["name"]):
         with SessionLocal() as session:
             versions = plan_context(session, int(snap["owner_user_id"]), now.date().isoformat(),
                                     history=plan_source == "evening")
@@ -715,10 +715,12 @@ def _run_agent_report(
         raise RuntimeError(agent_error)
     if not answer:
         raise RuntimeError("模型未返回有效内容")
-    # 白话改稿会重排段落，哨兵需要保留“变化 / 原因”两行才能生成短卡。
-    if not intraday:
-        answer = _plain_report(snap, answer)
+    answer = _plain_report(snap, answer)
+    return _publish_report(snap, now, job_run_id, answer, model_name, digest_event_ids, plan_source=plan_source)
 
+
+def _publish_report(snap, now, job_run_id, answer, model_name, digest_event_ids, *,
+                    plan_source=None, bulletin: intraday.Bulletin | None = None) -> ReportResult:
     report_id = f"rhythm-{job_run_id}"
     plan_meta: dict[str, Any] = {}
     warnings: list[str] = []
@@ -730,7 +732,7 @@ def _run_agent_report(
             warnings.append(plan_result.note)
             answer = f"{answer}\n\n---\n\n{plan_result.note}"
     else:
-        plan_meta = _current_plan_meta(snap, now)
+        plan_meta = bulletin.meta if bulletin else _current_plan_meta(snap, now)
     if plan_source == "evening":
         shadow_url = _shadow_compare_link(snap, now)
         if shadow_url:
@@ -740,6 +742,17 @@ def _run_agent_report(
     notification_id: int | None = None
     notification_error: str | None = None
     with SessionLocal() as session:
+        if bulletin is not None:
+            try:
+                from backend.app.skills.agent_workspace import workspace_user_scope, ws_write_file
+
+                with workspace_user_scope(int(snap["owner_user_id"])):
+                    archived = ws_write_file(f"notes/reviews/{now:%Y-%m-%d}/intraday-{now:%H:%M}.md", answer)
+                    if "error" in archived:
+                        raise RuntimeError(archived["error"])
+            except Exception as exc:
+                _log("WARNING", "盘中行情归档失败", {"run_id": job_run_id, "error": str(exc)[:240]})
+                warnings.append("盘中行情归档失败，请从执行历史查看报告。")
         if plan_source and snap.get("owner_user_id"):
             try:
                 archive_report(session, int(snap["owner_user_id"]), now, plan_source, job_run_id,
@@ -786,7 +799,7 @@ def _run_agent_report(
             generated = generated + timedelta(hours=8)
         generated_text = generated.strftime("%Y-%m-%d %H:%M:%S") if generated else "待核"
         _mark_events_merged(digest_event_ids)
-        if snap["push_channel_key"]:
+        if snap["push_channel_key"] and (bulletin is None or bulletin.changed):
             trigger_label = "手动执行" if snap.get("trigger_type") == "manual" else "自动调度"
             digital_human_name = profile.name if profile else (snap["digital_human_code"] or "系统")
             notification = send_feishu(
@@ -803,7 +816,7 @@ def _run_agent_report(
                     ("生成时间", generated_text),
                 ],
                 card_footer="SixRabbits Stock | 自动生成，仅供研究与复盘，不构成投资建议",
-                card_brief=_intraday_brief(answer) if intraday else True,
+                card_brief=bulletin.brief if bulletin else True,
                 owner_user_id=snap.get("owner_user_id"),
                 share=ShareSpec(
                     source_type="agent_report",
@@ -817,6 +830,8 @@ def _run_agent_report(
                 ),
             )
             notification_id = notification.id
+            if bulletin and notification.status == "sent":
+                intraday.remember(session, int(snap["owner_user_id"]), now, report_id, bulletin)
             if notification.status not in ("sent", SKIPPED):
                 notification_error = notification.error or "飞书未确认发送成功"
     return ReportResult(report_id, notification_id, answer, notification_error, " ".join(warnings) or None)
@@ -1570,7 +1585,7 @@ def _execute_job(job_key: str, run_id: str) -> None:
                             .limit(1)
                         ) is not None
 
-            if not push_error and _should_extract_report_tasks(
+            if not push_error and not intraday.is_intraday(snapshot) and _should_extract_report_tasks(
                 extraction_mode=extraction_mode,
                 output_content=output_content or "",
                 has_task_batch=has_task_batch,
