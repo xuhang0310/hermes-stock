@@ -34,23 +34,20 @@ _NOTIFY_RETRY_WINDOW = timedelta(minutes=30)
 _ALERT_FOOTER = "SixRabbits Stock | 按计划价自动提醒，不下单，仅供研究与复盘"
 
 
-def _current_plans(db: Session, today: str) -> dict[int, TradePlan]:
-    """每位用户今天说了算的计划：已生效里最新的一份。明天才生效的计划今天不盯。"""
+def _current_plans(db: Session, today: str, *, now_utc: datetime | None = None) -> dict[int, TradePlan]:
+    """预取行情可包括今日生效的其他计划。触价和发送只认已生效的当日早午盘版。"""
     current: dict[int, TradePlan] = {}
-    for plan in db.scalars(
-        select(TradePlan).where(TradePlan.status == "active", TradePlan.plan_date <= today)
-    ).all():
-        held = current.get(plan.owner_user_id)
-        if held is None or (plan.plan_date, plan.activated_at or datetime.min) > (
-            held.plan_date,
-            held.activated_at or datetime.min,
-        ):
-            current[plan.owner_user_id] = plan
+    query = select(TradePlan).where(TradePlan.status == "active", TradePlan.plan_date == today,
+                                    TradePlan.superseded_at.is_(None), TradePlan.activated_at.is_not(None))
+    if now_utc is not None:
+        query = query.where(TradePlan.source.in_(rules.SAME_DAY_SOURCES), TradePlan.activated_at <= now_utc)
+    for plan in db.scalars(query.order_by(TradePlan.activated_at.desc(), TradePlan.created_at.desc())):
+        current.setdefault(plan.owner_user_id, plan)
     return current
 
 
-def _watchable(db: Session, today: str) -> list[tuple[TradePlanItem, TradePlan]]:
-    plans = {plan.plan_id: plan for plan in _current_plans(db, today).values()}
+def _watchable(db: Session, today: str, current: dict[int, TradePlan]) -> list[tuple[TradePlanItem, TradePlan]]:
+    plans = {plan.plan_id: plan for plan in current.values()}
     if not plans:
         return []
     items = db.scalars(
@@ -65,14 +62,14 @@ def _watchable(db: Session, today: str) -> list[tuple[TradePlanItem, TradePlan]]
     return [
         (item, plans[item.plan_id])
         for item in items
-        if rules.watch_direction(item.action, item.trigger_type)
+        if item.owner_user_id == plans[item.plan_id].owner_user_id and rules.watch_direction(item.action, item.trigger_type)
     ]
 
 
 def watch_symbols(today: str, *, session_factory=SessionLocal) -> set[str]:
     """计划里要盯的代码。买入的自选股可能不在持仓里，要一起放进每分钟刷新的列表。"""
     with session_factory() as db:
-        return {item.symbol for item, _ in _watchable(db, today)}
+        return {item.symbol for item, _ in _watchable(db, today, _current_plans(db, today))}
 
 
 def check_plan_triggers(
@@ -87,12 +84,12 @@ def check_plan_triggers(
     now_utc = to_utc(now)
     triggered = 0
     with session_factory() as db:
-        current = _current_plans(db, today)
+        current = _current_plans(db, today, now_utc=now_utc)
         for owner, plan in current.items():
             # 先对账：已经登记成交的条目就不用再提醒了
             reconcile_owner(db, owner, since=plan.plan_date, now=now_utc)
         holdings = {owner: open_holdings(db, owner) for owner in current}
-        for item, _plan in _watchable(db, today):
+        for item, _plan in _watchable(db, today, current):
             quote = quotes.get(item.symbol)
             if not quote or str(quote.get("trade_date") or "") != compact:
                 continue
@@ -130,7 +127,7 @@ def _send_due_alerts(quotes: dict[str, dict[str, Any]], now: datetime, *, sessio
     now_utc = to_utc(now)
     sent = 0
     with session_factory() as db:
-        current_ids = {p.plan_id for p in _current_plans(db, now.date().isoformat()).values()}
+        current_ids = {p.plan_id for p in _current_plans(db, now.date().isoformat(), now_utc=now_utc).values()}
         if not current_ids:
             return 0
         rows = db.execute(
@@ -164,6 +161,8 @@ def _send_due_alerts(quotes: dict[str, dict[str, Any]], now: datetime, *, sessio
                     # 无通道版本的时间只表示停止重试，不能抵消后来恢复通道的首次通知。
                     TradePlan.push_channel_key.is_not(None),
                     TradePlan.push_channel_key != "",
+                    TradePlan.plan_date == now.date().isoformat(),
+                    TradePlan.source.in_(rules.SAME_DAY_SOURCES),
                     TradePlanItem.owner_user_id == item.owner_user_id,
                     TradePlanItem.account_id == item.account_id,
                     TradePlanItem.plan_id != item.plan_id,

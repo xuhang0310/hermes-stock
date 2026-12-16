@@ -3,6 +3,8 @@
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 ### 2026-12-16 盘中短提醒
+- 盘中只取本人当天生效的早盘、午盘计划。行情模型仅接收数值白名单，推送前再核版本及状态。盘中生成与发送禁止调用 `previous_sales` 或 `_prior_sale`。昨日对账只在早盘展示，单笔历史核对由本人在计划页操作。独立触价和重试同样限制来源及日期。
+- 卖单核对中“买单已挂过”不可被更新或更晚到达的回报抹掉。同编号冲突应阻断，禁止累计两次。截止时间、费用、有效期或关联旧账变化后须重新核对，提醒仍按原单去重。历史正式早盘链接仅按本人原报告还原，不能套用后来版本。
 - 先卖后买由 `plans/funding.py` 统一核对。早午盘、盘中统计、登录后的复制和导出只取 `project().ready`。计划不齐显示待核。昨日对账单列，仅明确关联的旧账标在对应买单上。等待买单不得由触价、模型文字、其他账户资金解锁。
 - `plan_sale_checks` 只存核对证据、当日跳过和提醒去重状态。无券商接入。登录本人在 `PlanReview.vue` 填累计数，核齐只在页面显示，不能记交易、改持仓或推送。内部只读回报分笔按编号去重。改动时加跑 `python -m unittest tests.test_plan_funding`。
 

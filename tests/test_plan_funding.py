@@ -8,10 +8,10 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from backend.app.auth.auth import AuthContext, get_current_user
-from backend.app.core.models import PositionAccount, TradePlan, TradePlanItem
+from backend.app.core.models import PositionAccount, ReportShare, TradePlan, TradePlanItem
 from backend.app.data import share_api
 from backend.app.data.share_render import render_share_page
-from backend.app.plans import funding, service
+from backend.app.plans import funding, intraday, service
 from tests.test_trade_plans import ACCOUNT, BUY_SYMBOL, OWNER, SELL_SYMBOL, _PlanCase
 
 START = datetime(2026, 12, 16, 8, 45)
@@ -191,6 +191,22 @@ class SaleTests(_PlanCase):
             self.assertNotIn("不影响今天", page)
         self.assertEqual(funding.upgrade_hold_snapshot(self.db, OWNER+1, self.plan.report_id, old)["headline"], "待核")
         self.assertEqual(funding.upgrade_hold_snapshot(self.db, OWNER, "another", old)["headline"], "待核")
+        import json
+        summary = json.dumps({"plan_stats": service._plan_stats(holds)})
+        share = ReportShare(share_id="d"*32, owner_user_id=OWNER, source_type="agent_report",
+                            source_ref=self.plan.report_id, meta_json=summary, title="早盘挂单清单",
+                            content_md="原始早盘报告", expires_at=datetime.utcnow() + timedelta(days=1))
+        self.plan.status = "superseded"
+        self.db.add(share)
+        self.db.commit()
+        html = share_api.share_page(share.share_id, self.db).body.decode()
+        self.assertIn("持仓22项（11只股票）", html)
+        self.assertIn("12月15日，2项待核，今天不续挂", html)
+        self.assertNotIn("plan_review=", html)
+        self.assertEqual(share.meta_json, summary)
+        share.source_ref = "different"
+        self.db.commit()
+        self.assertNotIn("持仓22项（11只股票）", share_api.share_page(share.share_id, self.db).body.decode())
 
     def test_partial_and_then_cash_confirmation(self):
         self.assertEqual(self.record(self.receipt("b", DONE, 300, 0, 3595, cash=None))["status"], "请核对原单")
@@ -242,3 +258,84 @@ class SaleTests(_PlanCase):
             self.clock = service.to_utc(DONE.replace(hour=15))
             self.assertEqual(client.get(url).status_code, 409)
         self.send.assert_not_called()
+
+    def test_placed_is_permanent_even_if_late_or_correcting_same_id(self):
+        a = self.receipt("a", PART, 200, 300, 2397, buy_status="placed")
+        b = self.receipt("b", DONE, 300, 0, 3595)
+        self.record(b)
+        for check in (a, b, self.check()):
+            state = self.record(check)
+            self.assertEqual(state["status"], "已有买单")
+            self.assertNotIn("price", state)
+        self.send.assert_not_called()
+
+    def test_same_id_correction_to_placed_blocks_later_fill(self):
+        self.record(self.receipt("a", PART, 200, 300, 2397, buy_status="unknown"))
+        self.record(self.receipt("a", PART, 200, 300, 2397, buy_status="placed"))
+        state = self.record(self.receipt("b", DONE, 300, 0, 3595))
+        self.assertEqual(state["filled"], 500)
+        self.assertEqual(state["status"], "已有买单")
+        self.send.assert_not_called()
+
+    def test_same_id_different_amount_requires_manual_review(self):
+        self.record(self.receipt("a", PART, 200, 300, 2397))
+        self.record(self.receipt("a", PART, 200, 300, 2250))
+        state = self.record(self.receipt("b", DONE, 300, 0, 3595))
+        self.assertEqual(state["status"], "待核")
+        self.assertNotIn("price", state)
+        self.assertEqual(state["filled"], 500)
+        self.assertTrue(self.record(self.check())["satisfied"])
+        self.send.assert_not_called()
+
+    def test_changed_terms_need_new_confirmation_without_rearming_push(self):
+        fill = self.receipt("a", DONE, 500, 0, 5992)
+        self.record(fill)
+        self.buy.buy_before = "14:50"
+        later = DONE.replace(hour=14, minute=40)
+        for state in (self.view(later)["waiting"][0], self.record(fill, later)):
+            self.assertEqual(state["status"], "待核")
+            self.assertNotIn("price", state)
+        self.assertTrue(self.record(self.check(), later)["satisfied"])
+        self.buy.buy_fee = 6
+        self.assertNotIn("price", self.view(later)["waiting"][0])
+        self.assertTrue(self.record(self.check(), later)["satisfied"])
+        self.send.assert_called_once()
+
+    def test_prior_only_can_check_and_skip_without_reviving_an_old_sale(self):
+        old = self.db.scalar(select(TradePlanItem).where(TradePlanItem.name == "旧单0"))
+        self.buy.funding_sell_no = None
+        self.buy.prior_sell_id = old.id
+        self.db.commit()
+        state = self.view()["waiting"][0]
+        self.assertTrue(state["editable"])
+        self.assertTrue(state["prior_only"])
+        self.assertEqual(state["target"], 100)
+        self.assertIn("旧单0", state["message"])
+        self.assertNotIn("等卖出", self.view()["caption"])
+        self.assertIn("今天跳过", self.page())
+        self.assertIn("核对旧账", self.page())
+        with self.assertRaises(ValueError):
+            self.record(self.receipt("x", DONE, 100, 0, 5992, sale_id=old.id))
+        self.db.rollback()
+        self.assertNotIn("price", self.record(self.check(filled=70, pending=30, sale_status="open")))
+        self.assertTrue(self.record(self.check(filled=100))["satisfied"])
+        self.assertEqual(self.record(None)["status"], "今天已跳过")
+        self.assertEqual(self.record(self.check(filled=100))["status"], "今天已跳过")
+        self.assertFalse(old.executed_qty)
+        self.send.assert_not_called()
+
+    def test_intraday_never_looks_up_old_sales_including_explicit_prior(self):
+        self.buy.prior_sell_id = self.db.scalar(select(TradePlanItem.id).where(TradePlanItem.name == "旧单0"))
+        self.db.commit()
+        with (patch.object(funding, "previous_sales", side_effect=AssertionError("昨日对账")),
+              patch.object(funding, "_prior_sale", side_effect=AssertionError("旧卖单"))):
+            for no in (1, None):
+                self.buy.funding_sell_no = no
+                plan_id, summary, states, meta = intraday._plan(self.db, OWNER, PART)
+                self.assertEqual(plan_id, self.plan.plan_id)
+                self.assertNotRegex(str((summary, states, meta)), "旧单0|旧账|回款|19[.]90")
+                self.assertEqual(meta["intraday"]["counts"]["buy"], 1)
+                self.assertNotIn("条件待核", meta["intraday"]["caption"])
+            self.plan.source = "weekly"
+            self.db.commit()
+            self.assertIsNone(intraday._plan(self.db, OWNER, PART)[0])

@@ -34,6 +34,9 @@ def lock_for(owner: int):
 
 
 def is_intraday(snap: dict) -> bool:
+    # 盘中任务即使被改名为“盘中短提醒·挂单调整”，仍不能进入通用工具流程。
+    if re.search(r"盘中短提醒|盘中提醒|intraday|sentinel", f"{snap.get('name')} {snap.get('job_key')}", re.I):
+        return True
     if rules.plan_source_for_job(snap.get("job_key"), snap.get("name")):
         return False
     return bool(re.search(r"盘中|短提醒|哨兵|sentinel|intraday",
@@ -127,6 +130,7 @@ def _plan(db, owner, now):
     day = now.date().isoformat()
     plan = db.scalar(select(TradePlan).where(
         TradePlan.owner_user_id == owner, TradePlan.plan_date == day, TradePlan.status == "active",
+        TradePlan.source.in_(rules.SAME_DAY_SOURCES),
         TradePlan.activated_at <= to_utc(now), TradePlan.superseded_at.is_(None),
     ).order_by(TradePlan.activated_at.desc(), TradePlan.created_at.desc()).limit(1))
     if not plan or now.time() >= rules.MARKET_CLOSE:
@@ -140,7 +144,7 @@ def _plan(db, owner, now):
     actions = [i for i in items if rules.item_family(i.action)]
     if any(not _SYMBOL.fullmatch(i.symbol) or not i.quantity or not i.trigger_price for i in actions):
         return None, "今日计划条件不完整，请核对计划页", {}, {}
-    view = funding.project(db, plan, items, now)
+    view = funding.project(db, plan, items, now, intraday=True)
     if view.get("incomplete"):
         return None, "今日计划未出齐，待核", {}, {}
     summary = (f"今日计划有 {len(actions)} 条价格条件" if actions else
@@ -150,6 +154,8 @@ def _plan(db, owner, now):
     linked = {w["sell_id"] for w in view["waiting"] if w.get("sell_id")}
     if linked:
         summary = "今日有先卖后买计划，请按最新核对记录复核"
+    elif any(funding.dependent(i) for i in actions):
+        summary = view["headline"]
     for item in actions:
         if funding.dependent(item):
             continue
@@ -186,7 +192,37 @@ def _previous(db, owner, now):
         return {}
     if row.observed_at > now:
         raise RuntimeError("已有更新的盘中记录，跳过过时任务")
-    return json.loads(row.state_json)
+    if row.observed_at.date() != now.date():
+        return {}
+    try:
+        state = json.loads(row.state_json)
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(state, dict) or not isinstance(state.get("quotes"), dict):
+        return {}
+    # 上一轮快照只允许数值行情进入模型，不能透传旧版扩展字段或文本。
+    quotes = {}
+    for symbol, value in state["quotes"].items():
+        if not _SYMBOL.fullmatch(symbol) or not isinstance(value, dict):
+            continue
+        price = _number(value.get("price"))
+        if price and price > 0:
+            quotes[symbol] = dict(price=price, pct=_number(value.get("pct")), volume=_number(value.get("volume")))
+    return dict(quotes=quotes, time=row.observed_at.strftime("%H:%M"),
+                items=state.get("items") if isinstance(state.get("items"), dict) else {},
+                summary=state.get("summary"), missing=state.get("missing"),
+                events=state.get("events") if isinstance(state.get("events"), list) else [])
+
+
+def verify_publication(db, owner, now, bulletin):
+    """报告入库后再核一次，换版或核对状态变化时不发旧卡、不写成功快照。"""
+    plan_id, summary, items, meta = _plan(db, owner, now)
+    state = bulletin.state
+    if (state["plan_id"], state["summary"], state["items"]) != (plan_id, summary, items):
+        raise RuntimeError("盘中计划已变更，已阻止发送旧版提醒")
+    public = bulletin.meta.get("intraday")
+    if public and any(public.get(k) != v for k, v in meta.get("intraday", {}).items()):
+        raise RuntimeError("盘中条件已变更，已阻止发送过时提醒")
 
 
 def _changes(prices, last):

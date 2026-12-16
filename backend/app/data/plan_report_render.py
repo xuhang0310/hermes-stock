@@ -288,7 +288,8 @@ def _morning(view: dict, article: str, history: str) -> str:
                     parts.append(f'<small>{escape(w["until"])} 截止</small>')
                 detail = f'{url}&amp;item={int(w["id"])}'
                 if w["editable"] and not w.get("satisfied"):
-                    parts.append(f'<div class="links"><a href="{detail}">核对卖出</a>'
+                    label = "核对旧账" if w.get("prior_only") else "核对卖出"
+                    parts.append(f'<div class="links"><a href="{detail}">{label}</a>'
                                  f'<a href="{detail}&amp;skip=1">今天跳过</a></div>')
                 elif w.get("satisfied"):
                     parts.append(f'<a class="ready-link" href="{detail}">登录查看最新状态</a>')
@@ -321,6 +322,8 @@ def render_plan_report(meta: dict, generated: datetime | None, expires_on: str, 
     view = meta["morning" if morning else "intraday"]
     title = ("午盘计划" if view.get("midday") else "早盘计划") if morning else "盘中提醒"
     time_note = "北京时间" if not morning or view.get("incomplete") else "已生效"
+    if view.get("archived"):
+        time_note = "当时计划"
     content = _morning(view, article, history) if morning else _highlights(view) + _holdings(view)
     replay = '<div class="test">测试回放 · 仅展示当时记录</div>' if meta.get("test_replay") else ""
     observed = datetime.strptime(view["observed_at"], "%Y-%m-%d %H:%M")

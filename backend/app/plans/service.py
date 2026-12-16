@@ -704,7 +704,7 @@ def morning_report_view(db: Session, plan: TradePlan, items: list[TradePlanItem]
     observed = beijing_time(plan.activated_at) or beijing_time(utc_now())
     if plan.source != "premarket" or not plan.activated_at:
         return dict(pending_view(), observed_at=observed.strftime("%Y-%m-%d %H:%M"))
-    view = project(db, plan, items, observed)
+    view = project(db, plan, items, observed, include_history=True)
     view["observed_at"] = observed.strftime("%Y-%m-%d %H:%M")
     if not view.get("incomplete"):
         view["watches"] = _observation_rows(text, items)

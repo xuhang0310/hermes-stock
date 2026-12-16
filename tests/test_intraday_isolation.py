@@ -239,6 +239,41 @@ class IntradayTests(_PlanCase):
         self.agent.assert_not_called()
         self.read_file.assert_not_called()
 
+    def test_untrusted_previous_quote_fields_cannot_reach_model_or_card(self):
+        self.fire()
+        with self.Session() as db:
+            snap = db.scalar(select(IntradaySnapshot))
+            state = json.loads(snap.state_json)
+            state["time"] = self.old_text
+            for q in state["quotes"].values():
+                q.update(memo=self.old_text, volume=self.old_text)
+            snap.state_json = json.dumps(state)
+            db.commit()
+        self.snap["name"] = "下午盘中短提醒·挂单调整"
+        self.prices = {k:(v[0]+0.2, v[1]) for k,v in self.prices.items()}
+        self.fire(START + timedelta(minutes=5))
+        self.assertEqual(self.llm.call_count, 2)
+        self.assertNotIn(self.old_text, str(self.llm.call_args))
+        self.assertNotIn(self.old_text, self._page())
+        self.agent.assert_not_called()
+
+    def test_replacement_between_assembly_and_send_stops_publication(self):
+        self._plan_ready()
+        build = intraday.build
+
+        def replace(*args):
+            bulletin = build(*args)
+            with self.Session() as db:
+                db.scalar(select(TradePlan)).status = "superseded"
+                db.commit()
+            return bulletin
+
+        with patch.object(intraday, "build", side_effect=replace), self.assertRaisesRegex(RuntimeError, "阻止"):
+            self.fire()
+        self.assertFalse(self.pushes)
+        with self.Session() as db:
+            self.assertIsNone(db.scalar(select(IntradaySnapshot)))
+
     def test_replay_eight_rounds(self):
         rounds = []
         for n, at in enumerate(["09:35", "10:05", "10:35", "11:05", "13:05", "13:35", "14:05", "14:35"]):
@@ -247,7 +282,9 @@ class IntradayTests(_PlanCase):
                      for i, symbol in enumerate(list(quotes) * 2)]
             rounds.append(dict(time=at, quotes=quotes, items=items, source="premarket" if n < 4 else "midday",
                                prior=("昨" if n < 4 else "") + "卖单是否全成、回款是否可用均待核"))
-        self.replay(rounds)
+        with (patch("backend.app.plans.funding.previous_sales", side_effect=AssertionError("禁止昨日对账")),
+              patch("backend.app.plans.funding._prior_sale", side_effect=AssertionError("禁止旧单查询"))):
+            self.replay(rounds)
 
     def replay(self, rounds, *, inject=True):
         """测试也可传入本地脱敏记录。每次用历史错误句作为模型输出，检查所有发布出口。"""

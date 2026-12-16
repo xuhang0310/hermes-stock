@@ -50,7 +50,7 @@ _JOB_NAME_SOURCES = (
     ("下月操作计划", "monthly"),
     ("全自动选股", "selection"),
 )
-_SAME_DAY_SOURCES = frozenset({"premarket", "midday"})
+SAME_DAY_SOURCES = frozenset({"premarket", "midday"})
 _MULTI_DAY_SOURCES = frozenset({"weekly", "monthly"})
 
 _THOUSANDS = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
@@ -80,7 +80,7 @@ def next_open_day(after: date, is_open: Callable[[date], bool]) -> date:
 def effective_plan_date(source: str, now: datetime, is_open: Callable[[date], bool]) -> date:
     """计划从哪个交易日开始生效：早盘、午盘盯当天，其余（含收盘后手动重跑）盯下一个交易日。"""
     today = now.date()
-    if source in _SAME_DAY_SOURCES and is_open(today) and now.time() < MARKET_CLOSE:
+    if source in SAME_DAY_SOURCES and is_open(today) and now.time() < MARKET_CLOSE:
         return today
     return next_open_day(today, is_open)
 

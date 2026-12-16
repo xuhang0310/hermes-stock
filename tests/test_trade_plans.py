@@ -531,6 +531,24 @@ class ActivationTests(_PlanCase):
 
 
 class WatcherTests(_PlanCase):
+    def test_weekly_or_old_order_cannot_trigger_or_retry_in_intraday_channel(self):
+        self._plan_ready()
+        now = datetime(2026, 11, 3, 10, 0)
+        with self.Session() as db:
+            plan = db.scalar(select(TradePlan))
+            item = db.scalar(select(TradePlanItem))
+            item.valid_until = "2026-11-06"
+            for source, day in (("weekly", "2026-11-03"), ("premarket", "2026-11-02")):
+                plan.source, plan.plan_date = source, day
+                item.status, item.triggered_at = "pending", None
+                db.commit()
+                result, calls = self._tick({SELL_SYMBOL: _quote(23)}, now)
+                self.assertEqual(result["triggered"], 0)
+                self.assertEqual(calls, [])
+                item.status, item.triggered_at = "triggered", service.to_utc(now)
+                db.commit()
+                self.assertEqual(self._tick({SELL_SYMBOL: _quote(23)}, now)[1], [])
+
     def test_watch_list_includes_planned_buys_that_are_not_held(self) -> None:
         buy = {"account_id": ACCOUNT, "symbol": BUY_SYMBOL, "action": "buy", "trigger_price": 19.85, "quantity": 2000}
         self._plan_ready([buy, self._sell()], "兴业银行 19.85 2000 股；同力天启 22.18 2,400")

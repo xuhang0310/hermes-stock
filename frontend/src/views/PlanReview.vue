@@ -5,6 +5,7 @@ import { request } from '../api'
 type Review = {
   id: number; label: string; name: string; sell?: string; target: number; until?: string
   status: string; message: string; editable: boolean; filled?: number; pending?: number
+  prior_only?: boolean; sale_date?: string
   uncovered?: number; net?: number; cash?: number; satisfied?: boolean
   price?: string; quantity?: number; fee?: number; cost?: number; usable?: number
 }
@@ -67,7 +68,7 @@ function choose(item?: Review) {
 function startEdit() {
   const w = current.value
   if (!w) return
-  Object.assign(fields, { filled: w.filled ?? '', pending: w.pending ?? '', net: w.net ?? '', cash: w.cash ?? '',
+  Object.assign(fields, { filled: w.filled ?? '', pending: w.prior_only ? 0 : w.pending ?? '', net: w.net ?? '', cash: w.cash ?? '',
     sale_status: 'unknown', buy_status: 'unknown', valid: '' })
   editing.value = true
 }
@@ -104,16 +105,17 @@ onUnmounted(() => {
 
 <template>
   <main class="review">
-    <header><strong>史璟轩 <em>/ {{ current?.satisfied ? '条件复核' : current ? '核对卖出' : '当日计划' }}</em></strong>
+    <header><strong>史璟轩 <em>/ {{ current?.satisfied ? '条件复核' : current?.prior_only ? '核对旧账' : current ? '核对卖出' : '当日计划' }}</em></strong>
       <button v-if="current" @click="choose()">全部计划</button><a v-else href="/">返回工作台</a></header>
     <p v-if="message" aria-live="polite">{{ message }}</p>
     <template v-if="plan && current">
       <section class="hero">
         <strong>{{ plan.as_of.slice(11,16) }}　 {{ current.label }} · {{ current.sell }}</strong>
+        <p v-if="current.prior_only">{{ current.sale_date }} 原单已到期，仅核对历史记录</p>
         <h1>{{ current.status }}</h1><p>{{ current.message }}</p>
         <div v-if="current.satisfied" class="grid"><div>指定净款<b>{{ money(current.net) }}</b></div>
           <div>同户可用<b>{{ money(current.cash) }}</b></div><div>含费需用<b>{{ money(current.cost) }}</b></div></div>
-        <div v-else class="grid"><div>计划卖出<b>{{ shares(current.target) }}</b></div>
+        <div v-else-if="!current.prior_only" class="grid"><div>计划卖出<b>{{ shares(current.target) }}</b></div>
           <div>已成交<b>{{ shares(current.filled) }}</b></div><div>仍在挂<b>{{ shares(current.pending) }}</b></div></div>
       </section>
       <template v-if="current.satisfied">
@@ -127,6 +129,12 @@ onUnmounted(() => {
           <p>本人决定是否在券商端操作。已有买单请勿重复。</p>
         </section>
       </template>
+      <section v-else-if="current.prior_only" class="wait">
+        <strong>{{ current.label }} · {{ current.name }}</strong>
+        <div class="row">原卖单数量 <b>{{ shares(current.target) }}</b></div>
+        <div class="row">原单累计成交 <b>{{ shares(current.filled) }}</b></div>
+        <p>只核对这笔历史卖出对当前买入的影响，不会续挂原单。</p>
+      </section>
       <template v-else-if="current.target">
         <h2>核对原卖单 <small>分笔累计，重复回报只算一次</small></h2>
         <section>
@@ -148,15 +156,15 @@ onUnmounted(() => {
         </template>
         <form v-else-if="editing" @submit.prevent="load('save')">
           <label>累计成交（股）<input v-model="fields.filled" type="number" min="0" :max="current.target" placeholder="待核"></label>
-          <label>仍在挂（股）<input v-model="fields.pending" type="number" min="0" :max="current.target" placeholder="待核"></label>
-          <label>指定卖单状态<select v-model="fields.sale_status"><option value="unknown">待核</option><option value="open">仍在挂</option><option value="filled">全部成交</option><option value="cancelled">已撤</option><option value="rejected">已拒</option></select></label>
+          <label v-if="!current.prior_only">仍在挂（股）<input v-model="fields.pending" type="number" min="0" :max="current.target" placeholder="待核"></label>
+          <label>指定卖单状态<select v-model="fields.sale_status"><option value="unknown">待核</option><option v-if="!current.prior_only" value="open">仍在挂</option><option value="filled">全部成交</option><option value="cancelled">已撤</option><option value="rejected">已拒</option></select></label>
           <label>扣费后净款（元）<input v-model="fields.net" type="number" min="0" step="0.01" placeholder="待核"></label>
           <label>同户可用（元）<input v-model="fields.cash" type="number" min="0" step="0.01" placeholder="待核"></label>
           <label>这笔买单<select v-model="fields.buy_status"><option value="unknown">待核</option><option value="none">确认没挂过</option><option value="placed">已经挂过</option></select></label>
           <label>原条件仍有效<select v-model="fields.valid"><option value="">待核</option><option value="yes">已确认有效</option><option value="no">已失效</option></select></label>
           <div class="buttons"><button :disabled="busy">更新核对结果</button><button type="button" @click="editing=false">返回</button></div>
         </form>
-        <div v-else class="buttons"><button @click="startEdit">核对卖出</button><button @click="skipping=true">今天跳过</button></div>
+        <div v-else class="buttons"><button @click="startEdit">{{ current.prior_only ? '核对旧账' : '核对卖出' }}</button><button @click="skipping=true">今天跳过</button></div>
       </section>
     </template>
     <template v-else-if="plan">
@@ -167,7 +175,7 @@ onUnmounted(() => {
       </section>
       <section v-for="w in plan.waiting" :key="w.id" class="wait">
         <strong>{{ w.label }} · {{ w.name }}</strong><p>{{ w.status }} · {{ w.message }}</p>
-        <button v-if="w.editable" @click="choose(w)">{{ w.satisfied ? '本人复核' : '核对卖出' }}</button>
+        <button v-if="w.editable" @click="choose(w)">{{ w.satisfied ? '本人复核' : w.prior_only ? '核对旧账' : '核对卖出' }}</button>
       </section>
     </template>
     <button v-else :disabled="busy" @click="load()">{{ busy ? '正在核对…' : '重新核对' }}</button>

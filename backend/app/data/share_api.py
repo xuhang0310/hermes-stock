@@ -121,6 +121,15 @@ def share_page(share_id: str, db: Session = Depends(get_db)) -> HTMLResponse:
     else:
         meta = share_meta(row)
         morning = meta.get("morning") or {}
+        stats = meta.get("plan_stats")
+        if (not morning and "intraday" not in meta and not meta.get("test_replay")
+                and row.owner_user_id and row.source_ref and row.source_type == "agent_report"
+                and isinstance(stats, dict) and stats.get("hold") and stats.get("buy") == stats.get("sell") == 0
+                and not stats.get("stop")):
+            archive = funding.upgrade_hold_snapshot(db, row.owner_user_id, row.source_ref, None,
+                                                    stats=stats, text=row.content_md)
+            if archive:
+                meta["morning"] = archive
         if (isinstance(morning, dict) and morning.get("v") == 1 and morning.get("headline") == "今日无需挂单"
                 and row.owner_user_id and row.source_ref and row.source_type == "agent_report"
                 and isinstance(morning.get("observed_at"), str) and isinstance(morning.get("accounts"), list)):
@@ -130,7 +139,7 @@ def share_page(share_id: str, db: Session = Depends(get_db)) -> HTMLResponse:
             now = service.beijing_time(service.utc_now())
             try:
                 plan, items = funding.load_plan(db, row.owner_user_id, morning["plan_id"], now)
-                current = funding.project(db, plan, items, now)
+                current = funding.project(db, plan, items, now, include_history=True)
                 current.update(watches=morning.get("watches", []), midday=morning.get("midday", False))
                 meta["morning"] = current
             except (LookupError, ValueError):

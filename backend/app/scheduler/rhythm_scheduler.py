@@ -831,6 +831,8 @@ def _publish_report(snap, now, job_run_id, answer, model_name, digest_event_ids,
         generated_text = generated.strftime("%Y-%m-%d %H:%M:%S") if generated else "待核"
         _mark_events_merged(digest_event_ids)
         if snap["push_channel_key"] and (bulletin is None or bulletin.changed):
+            if bulletin is not None:
+                intraday.verify_publication(session, int(snap["owner_user_id"]), now, bulletin)
             trigger_label = "手动执行" if snap.get("trigger_type") == "manual" else "自动调度"
             digital_human_name = profile.name if profile else (snap["digital_human_code"] or "系统")
             card_title, button, brief = title, None, True
