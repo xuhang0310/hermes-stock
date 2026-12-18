@@ -19,6 +19,51 @@ async function setup(view, expose, { api, dashboard } = {}) {
   return ctx.result
 }
 
+test('workbench loads the published report on demand and ignores a late or mismatched detail', async () => {
+  let finish
+  const api = { reportDetail: () => new Promise(resolve => { finish = resolve }) }
+  const page = await setup('WorkbenchView', 'openReport, closeReport, reportBody, reportError, reportLoading, selectedReport', { api })
+  const summary = { report_id: 'noon', conclusion: '摘'.repeat(2000) }
+  const full = summary.conclusion + '\n\n结尾的对账说明'
+  const late = page.openReport({ report_id: 'early' })
+  assert.equal(page.reportLoading.value, true)
+  api.reportDetail = async id => ({ report_id: id, content: full })
+  await page.openReport(summary)
+  finish({ report_id: 'early', content: '另一份报告' })
+  await late
+  assert.equal(page.reportBody.value, full)
+  assert.equal(page.selectedReport.value.report_id, 'noon')
+  assert.equal(page.reportLoading.value, false)
+  api.reportDetail = async () => ({ report_id: 'other', content: '其他正文' })
+  await page.openReport(summary)
+  assert.equal(page.reportBody.value, '')
+  assert.ok(page.reportError.value)
+  api.reportDetail = async () => ({ report_id: 'noon', content: '   ' })
+  await page.openReport(summary)
+  assert.equal(page.reportBody.value, '')
+  assert.ok(page.reportError.value)
+  page.closeReport()
+  assert.equal(page.selectedReport.value, null)
+})
+
+test('an unavailable report is explicitly marked, retryable and cleared on close', async () => {
+  let finish
+  const api = { reportDetail: async () => { throw new Error('offline') } }
+  const page = await setup('WorkbenchView', 'openReport, closeReport, reportBody, reportError, reportLoading', { api })
+  const summary = { report_id: 'noon', conclusion: '摘要' }
+  await page.openReport(summary)
+  assert.equal(page.reportBody.value, '')
+  assert.ok(page.reportError.value)
+  api.reportDetail = () => new Promise(resolve => { finish = resolve })
+  const pending = page.openReport(summary)
+  assert.equal(page.reportError.value, '')
+  page.closeReport()
+  finish({ report_id: 'noon', content: '已关闭' })
+  await pending
+  assert.equal(page.reportBody.value, '')
+  assert.equal(page.reportLoading.value, false)
+})
+
 test('knowledge totals never flash zero and the current unfiltered page wins over delayed stats', async () => {
   let finish
   const api = {

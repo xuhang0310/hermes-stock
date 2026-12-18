@@ -3,22 +3,23 @@ from __future__ import annotations
 
 import html
 import logging
-from datetime import date
+from datetime import date, datetime
+from urllib.parse import quote as urlquote
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.app.core.models import MarketEvent, ReportShare, StockLatestPrice, TradePlan, TradePlanItem
-from backend.app.data.share_render import kpi_strip, long_date, page_shell
-from backend.app.data.share_service import expires_on_text, share_url
+from backend.app.data.share_render import kpi_strip, long_date, page_shell, render_markdown, render_notice_page
+from backend.app.data.share_service import expires_on_text
 from backend.app.events.service import flag_text, open_flags
-from backend.app.plans import rules
+from backend.app.market.quote_cache import LIVE_SOURCES, live_window
+from backend.app.plans import funding, rules, service
 from backend.app.plans.service import (
     account_labels,
     funding_blocker,
     beijing_time,
     plan_items,
-    plan_share_id,
     reconcile_owner,
 )
 
@@ -124,14 +125,20 @@ def _detail(item: TradePlanItem, distance: float | None) -> str:
     return "。".join(parts)
 
 
+def _current_quote(q: StockLatestPrice, now: datetime) -> bool:
+    return (q.trade_date == now.strftime("%Y%m%d") and q.source in LIVE_SOURCES
+            and q.price is not None and q.price > 0 and live_window(q.fetched_at, now))
+
+
 def _row(item: TradePlanItem, quote: StockLatestPrice | None, flag: MarketEvent | None = None,
          blocker: str | None = None) -> str:
-    from backend.app.plans.funding import dependent
-    if dependent(item):
+    if funding.dependent(item):
         return (f'<section class="row"><b>{html.escape(item.name or item.symbol)}</b>'
                 f'<p class="dt">先卖后买 · 请登录复核最新状态</p>'
                 f'<a href="/?plan_review={html.escape(item.plan_id)}&amp;item={item.id}">核对卖出</a></section>')
     price = float(quote.price) if quote is not None and quote.price is not None else None
+    price_html = (f'现价 <span class="fig">{rules.format_price(price)}</span> <small>{quote.fetched_at:%H:%M} 采集</small>'
+                  if price is not None else "现价待更新")
     plan_text = rules.describe_plan(item.action, item.trigger_type, item.trigger_price, item.quantity)
     status_class, status_text = _status(item)
     distance = _distance_percent(item, price)
@@ -150,29 +157,66 @@ def _row(item: TradePlanItem, quote: StockLatestPrice | None, flag: MarketEvent 
         f'<span class="cd fig">{html.escape(item.symbol.split(".")[0])}</span></span>'
         f'<span class="st {status_class}">{html.escape(status_text)}</span></div>'
         f'<div class="r2"><span class="do {_do_class(item)}">{html.escape(plan_text)}</span>'
-        f'<span class="now">现价 <span class="fig">{rules.format_price(price)}</span></span></div>'
+        f'<span class="now">{price_html}</span></div>'
         f"{bar}{detail_html}{flag_html}</section>"
     )
 
 
-def _superseded_banner(db: Session, plan: TradePlan) -> str:
-    if plan.status != "superseded":
-        return ""
+def inactive_page(db: Session, plan: TradePlan, now: datetime, *, history: str = "",
+                  snapshot: dict | None = None) -> str | None:
+    """报告和进度共用版本检查。旧链接只读，不对账、不转发新分享凭证。"""
+    day_plan = plan.source in rules.SAME_DAY_SOURCES
+    replaced = plan.status == "superseded" or plan.superseded_at is not None
+    if not replaced and (not day_plan or funding._active(plan, now)):
+        return None
+    if (plan.status == "draft" or not plan.activated_at or plan.activated_at > service.to_utc(now)
+            or plan.plan_date > now.date().isoformat()):
+        return render_notice_page("计划待核", "本版尚未生效，已隐藏操作区。")
     when = beijing_time(plan.superseded_at)
-    newer = db.get(TradePlan, plan.superseded_by) if plan.superseded_by else None
-    text = f"这份计划在 {when:%m-%d %H:%M} 已被新计划替代，下面的待触发条目不再提醒。"
-    if newer is not None:
-        share_id = plan_share_id(db, newer.plan_id)
-        if share_id:
-            return f'<p class="plan-banner">{html.escape(text)}<a href="{html.escape(share_url(share_id))}">看最新计划</a></p>'
-    return f'<p class="plan-banner">{html.escape(text)}</p>'
+    end = datetime.combine(date.fromisoformat(plan.plan_date), rules.MARKET_CLOSE)
+    if day_plan and now >= end and (not when or when >= end):
+        reason = f"{end:%m-%d %H:%M} 已到期。"
+    else:
+        reason = (f"{when:%m-%d %H:%M} " if when else "") + "已被新计划替代。"
+    link = ""
+    if day_plan and replaced and plan.plan_date == now.date().isoformat() and now < end:
+        candidates = list(db.scalars(select(TradePlan).where(
+            TradePlan.owner_user_id == plan.owner_user_id, TradePlan.plan_date == plan.plan_date,
+            TradePlan.source.in_(rules.SAME_DAY_SOURCES), TradePlan.status == "active",
+            TradePlan.plan_id != plan.plan_id, TradePlan.activated_at <= service.to_utc(now),
+        ).limit(2)))
+        if len(candidates) == 1 and funding._active(candidates[0], now):
+            newer = candidates[0]
+            if (newer.activated_at >= (plan.superseded_at or plan.activated_at)
+                    and funding.complete(db, newer, plan_items(db, newer.plan_id))):
+                href = "/?plan_review=" + urlquote(newer.plan_id, safe="")
+                link = f'<a href="{href}">登录查看最新计划</a>'
+    view = snapshot or {}
+    details = ""
+    if view.get("hold_only"):
+        for label in (view.get("holdings"), (view.get("prior") or {}).get("summary")):
+            if label:
+                details += f'<p class="dt">{html.escape(label)}</p>'
+    if history and not view.get("waiting") and not view.get("incomplete"):
+        details += ('<details><summary>查看历史原文（仅供复盘）</summary>'
+                    f'<article class="report">{render_markdown(history)[0]}</article></details>')
+    title = rules.SOURCE_LABELS.get(plan.source, "计划")
+    return page_shell(f"{title} · 本版已失效",
+                      f'<main class="page"><h1 class="page-title">本版已失效</h1>'
+                      f'<p class="page-meta">{html.escape(plan.plan_date)} · {html.escape(title)}</p>'
+                      f'<p class="plan-banner">{reason}请勿按旧版操作。{link}</p>{details}</main>',
+                      mast_note="历史记录", extra_css=_PLAN_CSS)
 
 
 def render_plan_page(db: Session, row: ReportShare) -> str | None:
     """row 是 source_type=trade_plan 的分享记录；计划不存在时返回 None。"""
     plan = db.get(TradePlan, row.source_ref) if row.source_ref else None
-    if plan is None:
+    if plan is None or plan.owner_user_id != row.owner_user_id:
         return None
+    now = beijing_time(service.utc_now())
+    archived = inactive_page(db, plan, now)
+    if archived:
+        return archived
     try:
         reconcile_owner(db, plan.owner_user_id, since=plan.plan_date)
         db.commit()
@@ -183,7 +227,8 @@ def render_plan_page(db: Session, row: ReportShare) -> str | None:
     items = plan_items(db, plan.plan_id)
     symbols = {item.symbol for item in items}
     quotes = (
-        {q.symbol: q for q in db.scalars(select(StockLatestPrice).where(StockLatestPrice.symbol.in_(symbols))).all()}
+        {q.symbol: q for q in db.scalars(select(StockLatestPrice).where(StockLatestPrice.symbol.in_(symbols)))
+         if _current_quote(q, now)}
         if symbols
         else {}
     )
@@ -202,8 +247,7 @@ def render_plan_page(db: Session, row: ReportShare) -> str | None:
     if not items:
         body_groups = '<p class="plan-empty">这份计划没有操作。</p>'
 
-    from backend.app.plans.funding import dependent
-    watched = [item for item in items if _is_watched(item) and not dependent(item)]
+    watched = [item for item in items if _is_watched(item) and not funding.dependent(item)]
     counts = [(sum(1 for item in watched if item.status == key), key) for key in _SUMMARY_ORDER]
     cells = [(count, _STATUS_LABELS[key]) for count, key in counts if count]
     summary_html = kpi_strip(cells) if cells else ""
@@ -215,15 +259,15 @@ def render_plan_page(db: Session, row: ReportShare) -> str | None:
     if activated is not None:
         made = f"{activated:%H:%M} 生成" if activated.date() == plan_day else f"{activated:%m-%d %H:%M} 生成"
     subtitle = "　".join(part for part in (long_date(plan_day), made) if part)
-    fetched = [q.fetched_at for q in quotes.values() if q.fetched_at is not None]
-    # 行情缓存的 fetched_at 是北京时间
-    updated = f"{max(fetched):%m-%d %H:%M} 更新" if fetched else ""
+    fetched = {q.fetched_at for q in quotes.values()}
+    updated = (f"{next(iter(fetched)):%m-%d %H:%M} 采集" if len(fetched) == 1 and len(quotes) == len(symbols)
+               else "行情时间见各项" if fetched else "行情待更新")
     foot = f"价格碰到不等于成交，以券商为准。链接有效期至 {expires_on_text(row)}。"
     return page_shell(
         f"{label} | {plan.plan_date}",
         f'<main class="page"><h1 class="page-title">{html.escape(label)}进度</h1>'
         f'<p class="page-meta">{html.escape(subtitle)}</p>'
-        f"{_superseded_banner(db, plan)}{summary_html}"
+        f"{summary_html}"
         f'<article class="report">{body_groups}</article>'
         f'<footer class="page-foot">{html.escape(foot)}</footer></main>',
         mast_note=updated,

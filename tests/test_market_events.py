@@ -557,8 +557,14 @@ class FlagTests(_Case):
                 share_id="a" * 32, owner_user_id=OWNER, source_type="trade_plan", source_ref="p", title="计划", content_md="",
                 expires_at=datetime(2026, 12, 5),
             )
-            html = render_plan_page(db, share)
+            # 在该份计划的有效期内检查提示，不能依赖运行测试当天的日期。
+            with patch("backend.app.plans.service.utc_now", return_value=to_utc(DAYTIME)):
+                html = render_plan_page(db, share)
+            with patch("backend.app.plans.service.utc_now", return_value=to_utc(DAYTIME + timedelta(days=1))):
+                expired = render_plan_page(db, share)
         self.assertIn("消息待复核｜增减持：海象新材减持", html)
+        self.assertIn("本版已失效", expired)
+        self.assertNotIn("待触发", expired)
 
     def test_a_price_alert_mentions_news_the_plan_has_not_seen(self) -> None:
         from backend.app.plans.watcher import alert_content

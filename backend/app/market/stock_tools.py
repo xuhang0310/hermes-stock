@@ -16,6 +16,9 @@ from backend.app.agents.answer_style import ANSWER_STYLE_RULES
 from backend.app.core.api_keys import TAVILY_POOL_PROVIDER, merge_api_keys
 from backend.app.core.database import engine
 from backend.app.core.settings import settings
+from backend.app.market.quote_cache import (
+    LIVE_SOURCES, PRICE_CACHE_TTL_OPEN_MINUTES, live_window, read_quotes, valid_quote, write_quotes,
+)
 from backend.app.market.tushare_catalog import (
     TUSHARE_API_SET,
     by_api_name,
@@ -1616,7 +1619,6 @@ def analyze_pattern(symbol: str, days: int = 60) -> dict:
     }
 
 
-PRICE_CACHE_TTL_OPEN_MINUTES = 10       # 开盘时段缓存有效期，超时才实取 TuShare
 PRICE_CACHE_CLOSED_RETRY_MINUTES = 30   # 收盘后缓存缺当日收盘价时的补取限频
 
 
@@ -1663,14 +1665,7 @@ def get_latest_price(symbol: str) -> dict:
     row: dict | None = None
     try:
         with engine.connect() as conn:
-            r = conn.execute(
-                text(
-                    "SELECT symbol, name, price, pre_close, pct_chg, trade_date, fetched_at "
-                    "FROM stock_latest_prices WHERE symbol = :s"
-                ),
-                {"s": ts_code},
-            ).mappings().first()
-            row = dict(r) if r else None
+            row = read_quotes(conn, [ts_code]).get(ts_code)
     except Exception:
         row = None
 
@@ -1702,20 +1697,23 @@ def get_latest_price(symbol: str) -> dict:
         "pct_chg": pct_chg,
         "trade_date": str(latest.get("trade_date") or ""),
         "fetched_at": now,
+        "source": "tushare",
     }
+    if not valid_quote(fresh):
+        if row:
+            return _latest_price_out(row, market_open=market_open, from_cache=True)
+        return {"error": "获取最新价失败: 行情价格或交易日无效"}
     try:
         with engine.begin() as conn:
-            conn.execute(
-                text(
-                    "INSERT INTO stock_latest_prices (symbol, name, price, pre_close, pct_chg, trade_date, source, fetched_at) "
-                    "VALUES (:symbol, :name, :price, :pre_close, :pct_chg, :trade_date, 'tushare', :fetched_at) "
-                    "ON DUPLICATE KEY UPDATE name = VALUES(name), price = VALUES(price), pre_close = VALUES(pre_close), "
-                    "pct_chg = VALUES(pct_chg), trade_date = VALUES(trade_date), source = VALUES(source), fetched_at = VALUES(fetched_at)"
-                ),
-                fresh,
-            )
+            write_quotes(conn, [fresh])
+            # 外呼期间可能已有更新的盘中价。以同一事务实际保留的版本为准。
+            saved = read_quotes(conn, [ts_code]).get(ts_code)
+            if saved and (saved["trade_date"] != fresh["trade_date"] or saved["source"] != fresh["source"]
+                          or saved["fetched_at"] > now):
+                return _latest_price_out(saved, market_open=market_open, from_cache=True)
     except Exception:
-        pass  # 缓存写入失败不影响本次返回
+        if row and (row.get("trade_date") or "") >= fresh["trade_date"]:
+            return _latest_price_out(row, market_open=market_open, from_cache=True)
     return _latest_price_out(fresh, market_open=market_open, from_cache=False)
 
 
@@ -1726,6 +1724,10 @@ def _price_needs_refresh(row: dict | None, now: datetime, market_open: bool) -> 
     if not isinstance(fetched_at, datetime):
         return True
     if market_open:
+        if (row.get("trade_date") == now.strftime("%Y%m%d") and row.get("source") in LIVE_SOURCES
+                and (now.hour, now.minute) < (15, 0)):
+            # 单股补取只有日线，不能把它当成分时更新。实时同步仍按原频率运行。
+            return False
         return (now - fetched_at) > timedelta(minutes=PRICE_CACHE_TTL_OPEN_MINUTES)
     if str(row.get("trade_date") or "") >= _latest_completed_trade_date(now):
         return False  # 非开盘时间且已有最近收盘价：不外呼
@@ -1741,7 +1743,9 @@ def _latest_price_out(row: dict, *, market_open: bool, from_cache: bool) -> dict
         else _latest_completed_trade_date(now)
     )
     trade_date = str(row.get("trade_date") or "")
-    stale = not trade_date or trade_date < expected_trade_date
+    delayed = (market_open and trade_date == expected_trade_date and row.get("source") in LIVE_SOURCES
+               and isinstance(fetched_at, datetime) and not live_window(fetched_at, now))
+    stale = not trade_date or trade_date < expected_trade_date or delayed
     intraday_unavailable = bool(market_open and stale)
     return {
         "symbol": row.get("symbol"),
@@ -1757,6 +1761,8 @@ def _latest_price_out(row: dict, *, market_open: bool, from_cache: bool) -> dict
         "stale": stale,
         "intraday_unavailable": intraday_unavailable,
         "freshness_note": (
+            f"仅有 {fetched_at:%H:%M} 采集的行情，当前时段行情待更新，不能据此判断盘中异动。"
+            if delayed else
             f"当前处于交易时段，但数据仅到 {trade_date or '未知日期'}；"
             "不能据此判断今日盘中是否涨停、跌停、炸板或发生异动。"
             if intraday_unavailable
@@ -1914,7 +1920,10 @@ def get_realtime_quotes(symbols: list[str] | tuple[str, ...]) -> dict:
 
     fetched_at = _sh_now()
     quotes: dict[str, dict[str, Any]] = {}
-    cache_rows: list[dict[str, Any]] = []
+    cache_rows: dict[str, dict[str, Any]] = {}
+    tick_times: dict[str, datetime] = {}
+    today = fetched_at.strftime("%Y%m%d")
+    market_open = _in_market_window(fetched_at)
     for row_source, row in raw_rows:
         symbol = normalize_a_share_symbol(str(row.get("ts_code") or ""))
         price = _float(row.get("close"))
@@ -1923,12 +1932,29 @@ def get_realtime_quotes(symbols: list[str] | tuple[str, ...]) -> dict:
         pre_close = _float(row.get("pre_close"))
         pct_chg = _pct(price, pre_close) if pre_close else None
         trade_time = str(row.get("trade_time") or "").strip()
-        if re.match(r"^\d{4}-\d{2}-\d{2}", trade_time):
-            trade_date = trade_time[:10].replace("-", "")
-        elif re.fullmatch(r"\d{8}", trade_time):
-            trade_date = trade_time
-        else:
-            trade_date = fetched_at.strftime("%Y%m%d")
+        # ETF 接口可能只返回快照。已有行情时间的报文必须按其实际日期和时刻校验。
+        tick = None
+        stamp = trade_time or str(row.get("trade_date") or "")
+        if not stamp:
+            if row_source != "tushare.rt_etf_k":
+                continue
+            stamp = today
+        try:
+            if re.fullmatch(r"\d{2}:\d{2}:\d{2}(?:\.\d+)?", stamp):
+                stamp = f"{fetched_at:%Y-%m-%d} {stamp}"
+            if re.fullmatch(r"\d{14}", stamp):
+                tick = datetime.strptime(stamp, "%Y%m%d%H%M%S")
+            elif len(stamp) > 10:
+                tick = datetime.fromisoformat(stamp)
+            trade_date = tick.strftime("%Y%m%d") if tick else date.fromisoformat(stamp).strftime("%Y%m%d")
+        except ValueError:
+            continue
+        if trade_date > today or (market_open and trade_date != today):
+            continue
+        if tick and (tick.tzinfo or tick > fetched_at or (market_open and not live_window(tick, fetched_at, tick=True))):
+            continue
+        if symbol in tick_times and (not tick or tick < tick_times[symbol]):
+            continue
         clean_name = str(row.get("name") or "").strip() or None
         quote = {
             "symbol": symbol,
@@ -1947,35 +1973,32 @@ def get_realtime_quotes(symbols: list[str] | tuple[str, ...]) -> dict:
             "is_realtime": row_source != "tushare.fund_daily",
             "fetched_at": fetched_at.isoformat(timespec="seconds"),
         }
+        cached = {k: quote[k] for k in ("symbol", "name", "price", "pre_close", "pct_chg", "trade_date", "source")}
+        cached["fetched_at"] = fetched_at
+        if not valid_quote(cached):
+            continue
+        if tick:
+            tick_times[symbol] = tick
         quotes[symbol] = quote
-        cache_rows.append(
-            {
-                "symbol": symbol,
-                "name": clean_name,
-                "price": price,
-                "pre_close": pre_close,
-                "pct_chg": pct_chg,
-                "trade_date": trade_date,
-                "source": row_source,
-                "fetched_at": fetched_at,
-            }
-        )
+        cache_rows[symbol] = cached
 
     if cache_rows:
         try:
             with engine.begin() as conn:
-                conn.execute(
-                    text(
-                        "INSERT INTO stock_latest_prices "
-                        "(symbol, name, price, pre_close, pct_chg, trade_date, source, fetched_at) "
-                        "VALUES (:symbol, :name, :price, :pre_close, :pct_chg, :trade_date, :source, :fetched_at) "
-                        "ON DUPLICATE KEY UPDATE name = VALUES(name), price = VALUES(price), "
-                        "pre_close = VALUES(pre_close), pct_chg = VALUES(pct_chg), "
-                        "trade_date = VALUES(trade_date), source = VALUES(source), "
-                        "fetched_at = VALUES(fetched_at), updated_at = VALUES(fetched_at)"
-                    ),
-                    cache_rows,
-                )
+                if tick_times:
+                    # 只有采集时刻落库。更早的回包不能证明是新价，锁定同批旧值后保守舍弃。
+                    for symbol, old in read_quotes(conn, list(tick_times), lock=True).items():
+                        if (old["trade_date"] == today and old["source"] in LIVE_SOURCES
+                                and tick_times[symbol] < old["fetched_at"]):
+                            del quotes[symbol], cache_rows[symbol]
+                write_quotes(conn, list(cache_rows.values()))
+                # 持仓和盯价直接消费返回值。被拒绝的旧包也不能继续下传。
+                saved = read_quotes(conn, list(quotes))
+                for symbol, current in saved.items():
+                    q = quotes[symbol]
+                    if (current["trade_date"] != q["trade_date"] or current["source"] != q["source"]
+                            or current["fetched_at"] > fetched_at):
+                        del quotes[symbol]
         except Exception as exc:  # noqa: BLE001
             return {
                 "error": f"实时行情已获取，但最新价缓存写入失败: {str(exc)[:300]}",

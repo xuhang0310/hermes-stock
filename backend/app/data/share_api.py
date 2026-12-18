@@ -13,10 +13,12 @@ import re
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.app.auth.auth import AuthContext, has_permission, require_permission
 from backend.app.core.database import get_db
+from backend.app.core.models import TradePlan
 from backend.app.core.response import fail, ok
 from backend.app.data.share_render import render_notice_page, render_share_page
 from backend.app.data.share_service import (
@@ -29,8 +31,8 @@ from backend.app.data.share_service import (
     share_out,
     share_status,
 )
-from backend.app.plans.page import render_plan_page
-from backend.app.plans import funding, service
+from backend.app.plans.page import inactive_page, render_plan_page
+from backend.app.plans import funding, rules, service
 from backend.app.shadow.page import render_shadow_page
 
 logger = logging.getLogger("hermes.share")
@@ -134,22 +136,34 @@ def share_page(share_id: str, db: Session = Depends(get_db)) -> HTMLResponse:
                 and row.owner_user_id and row.source_ref and row.source_type == "agent_report"
                 and isinstance(morning.get("observed_at"), str) and isinstance(morning.get("accounts"), list)):
             meta["morning"] = funding.upgrade_hold_snapshot(db, row.owner_user_id, row.source_ref, morning)
-        if (isinstance(morning, dict) and morning.get("plan_id") and not meta.get("test_replay")
-                and row.owner_user_id and (morning.get("waiting") or morning.get("ready"))):
+        page = None
+        morning = meta.get("morning") or {}
+        if (row.source_type == "agent_report" and row.owner_user_id and row.source_ref
+                and "intraday" not in meta and not meta.get("test_replay")
+                and (morning or isinstance(stats, dict))):
+            # 早期纯持仓分享没有 plan_id。只用本人原报告精确关联，不能按日期或标题猜测。
+            plans = list(db.scalars(select(TradePlan).where(
+                TradePlan.owner_user_id == row.owner_user_id, TradePlan.report_id == row.source_ref,
+                TradePlan.source.in_(rules.SAME_DAY_SOURCES),
+            ).limit(2)))
             now = service.beijing_time(service.utc_now())
-            try:
-                plan, items = funding.load_plan(db, row.owner_user_id, morning["plan_id"], now)
-                current = funding.project(db, plan, items, now, include_history=True)
-                current.update(watches=morning.get("watches", []), midday=morning.get("midday", False))
-                meta["morning"] = current
-            except (LookupError, ValueError):
-                return _html_response(render_notice_page("请查看最新计划", "本版已失效或明细待核，已隐藏操作区。"))
-        page = render_share_page(
-            title=row.title,
-            meta=meta,
-            content_md=row.content_md,
-            expires_on=expires_on_text(row),
-        )
+            if len(plans) == 1 and isinstance(morning, dict) and morning.get("plan_id", plans[0].plan_id) == plans[0].plan_id:
+                plan = plans[0]
+                page = inactive_page(db, plan, now, history=row.content_md, snapshot=morning)
+                if not page and morning and not morning.get("incomplete"):
+                    current = funding.project(db, plan, service.plan_items(db, plan.plan_id), now, include_history=True)
+                    current.update(watches=morning.get("watches", []), midday=plan.source == "midday",
+                                   observed_at=morning.get("observed_at"))
+                    meta["morning"] = current
+            elif morning or plans:
+                page = render_notice_page("计划待核", "无法确认本版计划，已隐藏操作区。")
+        if not page:
+            page = render_share_page(
+                title=row.title,
+                meta=meta,
+                content_md=row.content_md,
+                expires_on=expires_on_text(row),
+            )
     try:
         record_view(db, share_id)
     except Exception as exc:  # noqa: BLE001 - 打开次数只是参考，记不上也要让客户看到内容

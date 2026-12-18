@@ -26,6 +26,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import func, select, text
 
 from backend.app.core.database import SessionLocal, engine
+from backend.app.market.quote_cache import write_quotes
 from backend.app.core.models import (
     DailyBar,
     Instrument,
@@ -478,13 +479,7 @@ def _upsert_latest_prices(rows: list[dict], names: dict[str, str]) -> int:
     """全市场最新价批量刷新：选股器候选池（stock_latest_prices）由此扩到全市场。"""
     if not rows:
         return 0
-    stmt = text(
-        "INSERT INTO stock_latest_prices (symbol, name, price, pre_close, pct_chg, trade_date, source, fetched_at) "
-        "VALUES (:symbol, :name, :price, :pre_close, :pct_chg, :trade_date, :source, :fetched_at) "
-        "ON DUPLICATE KEY UPDATE name=VALUES(name), price=VALUES(price), pre_close=VALUES(pre_close), "
-        "pct_chg=VALUES(pct_chg), trade_date=VALUES(trade_date), fetched_at=VALUES(fetched_at)"
-    )
-    now = datetime.now()
+    now = datetime.now(_SHANGHAI).replace(tzinfo=None)
     count = 0
     with engine.begin() as conn:
         for chunk in _chunked(rows):
@@ -506,7 +501,7 @@ def _upsert_latest_prices(rows: list[dict], names: dict[str, str]) -> int:
                     }
                 )
             if params:
-                conn.execute(stmt, params)
+                write_quotes(conn, params)
                 count += len(params)
     return count
 

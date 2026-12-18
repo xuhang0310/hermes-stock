@@ -609,6 +609,10 @@ export const api = {
   ) => streamJsonRequest<WatchlistAgentStreamEvent>('/api/watchlist/agent/stream', payload, onEvent),
   agents: () => request<AgentItem[]>('/api/agents'),
   reports: () => request<ReportItem[]>('/api/reports'),
+  reportDetail: (id: string) =>
+    request<ApiEnvelope<{ report_id: string; content: string }>>(
+      '/api/reports/' + encodeURIComponent(id), { cache: 'no-store' }
+    ).then(result => result.data),
   riskChecks: () => request<RiskCheck[]>('/api/risk-checks'),
   logs: (params?: { module?: string; level?: string; limit?: number }) => {
     const q = new URLSearchParams()

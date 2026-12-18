@@ -8198,6 +8198,32 @@ body.workbench-modal-open {
   background: #0d0e0f;
 }
 
+.wb-report-content {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.wb-report-content article {
+  overflow-x: auto;
+}
+
+.wb-report-content table {
+  width: max-content;
+  min-width: 100%;
+  border-collapse: collapse;
+}
+
+.wb-report-content :is(th, td) {
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  max-width: 24em;
+}
+
+.wb-report-content article p {
+  margin: 0.6em 0;
+  font-size: 13px;
+}
+
 .wb-report-detail h3,
 .wb-run-detail h3 {
   margin: 0 0 7px;

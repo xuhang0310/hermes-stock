@@ -231,6 +231,44 @@ class SaleTests(_PlanCase):
         self.assertFalse(self._save([self._sell(), dict(buy, funding_sell_no=2)])["saved"])
         self.assertFalse(self._save([self._sell(), dict(buy, buy_before="15:10")])["saved"])
 
+    def test_replaced_waiting_plan_hides_price_and_rejects_old_review_actions(self):
+        import json
+
+        self.plan.report_id = "wait-for-sale"
+        meta = service.plan_report_meta(self.db, self.plan.plan_id, self.items)
+        meta["morning"] = service.morning_report_view(self.db, self.plan, self.items, "")
+        share = ReportShare(share_id="d"*32, owner_user_id=OWNER, source_type="agent_report",
+                            source_ref=self.plan.report_id, meta_json=json.dumps(meta), title="早盘计划",
+                            content_md="不得回显 19.90 元等待单", expires_at=datetime.utcnow()+timedelta(days=1))
+        self.db.add(share)
+        self.db.commit()
+        app = FastAPI()
+        app.include_router(share_api.router)
+        app.dependency_overrides[share_api.get_db] = lambda: self.db
+        app.dependency_overrides[get_current_user] = lambda: AuthContext(
+            user=SimpleNamespace(id=OWNER), permissions={"data:read", "data:write"})
+        url = f"/api/plans/{self.plan.plan_id}/review"
+        path = "/api/share/" + share.share_id
+        with TestClient(app) as client:
+            first = client.get(path).text
+            self.assertIn("核对卖出", first)
+            self.assertNotIn("19.90", first)
+            self.assertEqual(client.get(url).status_code, 200)
+            self.plan.status = "superseded"
+            self.plan.superseded_at = self.clock
+            self.db.commit()
+            archive = client.get(path).text
+            self.assertIn("本版已失效", archive)
+            for hidden in ("核对卖出", "今天跳过", "19.90", "现在可挂", "已生效"):
+                self.assertNotIn(hidden, archive)
+            self.assertEqual(client.get(url).status_code, 409)
+            self.assertEqual(client.post(f"{url}/{self.buy.id}", json=self.check().model_dump()).status_code, 409)
+            self.assertEqual(client.post(f"{url}/{self.buy.id}/skip").status_code, 409)
+            share.revoked_at = datetime.utcnow()
+            self.db.commit()
+            self.assertEqual(client.get(path).status_code, 410)
+        self.send.assert_not_called()
+
     def test_review_api_private_and_manual_only(self):
         app = FastAPI()
         app.include_router(share_api.router)

@@ -298,9 +298,12 @@ class PromptAndPageTests(_SizeCase):
 
     def test_the_page_shows_a_change_and_its_reason(self) -> None:
         self._both(self._sell(trigger_price=22.57, quantity=3000, size_note="半年报前不想一次卖太多"))
+        # 保存后还是草稿。真实进度分享由报告激活后生成。
+        activated = self._activate("同力天启 限价22.57元 卖3,000；兴业银行 20.33")
+        self.assertTrue(activated.plan_url)
         with self.Session() as db:
-            plan_id = db.scalar(select(TradePlanItem.plan_id).limit(1))
-            page = render_plan_page(db, ReportShare(share_id="a" * 32, owner_user_id=OWNER, source_type="trade_plan", source_ref=plan_id, title="t", content_md="", expires_at=datetime(2026, 12, 5)))
+            share = db.get(ReportShare, activated.plan_url.rsplit("/", 1)[1])
+            page = render_plan_page(db, share)
         self.assertIn("代码建议卖", page)
         self.assertIn("半年报前不想一次卖太多", page)
 

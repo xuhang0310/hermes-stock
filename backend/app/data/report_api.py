@@ -89,7 +89,7 @@ def reports_export_csv(
     _context: AuthContext = Depends(require_permission("dashboard:view")),
 ) -> Response:
     """导出最近的报告列表为 CSV（摘要字段，不含全文）。"""
-    rows = repository.reports(limit=_CSV_LIMIT)
+    rows = repository.for_user(_context.user.id).reports(limit=_CSV_LIMIT)
     output = io.StringIO()
     writer = csv.DictWriter(output, fieldnames=_EXPORT_COLUMNS, extrasaction="ignore")
     writer.writeheader()
@@ -106,11 +106,11 @@ def report_detail(
     report_id: str,
     repository: StockRepository = Depends(get_repo),
     _context: AuthContext = Depends(require_permission("dashboard:view")),
-) -> dict:
-    detail = repository.report_detail(report_id)
+) -> JSONResponse:
+    detail = repository.for_user(_context.user.id).report_detail(report_id)
     if detail is None:
         return JSONResponse(status_code=404, content=fail("报告不存在", code="not_found"))
-    return ok(detail)
+    return JSONResponse(content=ok(detail), headers={"Cache-Control": "private, no-store"})
 
 
 @router.get("/api/reports/{report_id}/export")
@@ -121,7 +121,7 @@ def report_export(
     _context: AuthContext = Depends(require_permission("dashboard:view")),
 ) -> Response:
     """单篇报告导出：md=Markdown 全文，json=结构化字段。"""
-    detail = repository.report_detail(report_id)
+    detail = repository.for_user(_context.user.id).report_detail(report_id)
     if detail is None:
         return JSONResponse(status_code=404, content=fail("报告不存在", code="not_found"))
     if format == "json":

@@ -57,7 +57,7 @@ def reports(
     limit: int = Query(default=50, ge=1, le=200),
     _context: AuthContext = Depends(require_permission("dashboard:view")),
 ) -> list[dict]:
-    return repository.reports(limit)
+    return repository.for_user(_context.user.id).reports(limit)
 
 
 @router.get("/api/risk-checks")

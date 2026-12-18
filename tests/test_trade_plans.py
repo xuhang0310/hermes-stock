@@ -926,6 +926,12 @@ class PlanPageTests(_PlanCase):
 
     def test_page_lists_live_status_by_account_without_login(self) -> None:
         url = self._ready()
+        self.clock = datetime(2026, 11, 3, 1, 47)
+        with self.Session() as db:
+            for q in db.scalars(select(StockLatestPrice)):
+                q.trade_date, q.source = "20261103", "tushare.rt_k"
+                q.fetched_at = datetime(2026, 11, 3, 9, 47)
+            db.commit()
         self._tick({SELL_SYMBOL: _quote(22.2)}, datetime(2026, 11, 3, 9, 47))
         response = self._client().get(f"/api/share/{self._share_id(url)}")
         self.assertEqual(response.status_code, 200)
@@ -943,6 +949,32 @@ class PlanPageTests(_PlanCase):
         self.assertIn("价格碰到不等于成交", page)
         self.assertEqual(response.headers["cache-control"], "private, no-store")
         self.assertIn("default-src 'none'", response.headers["content-security-policy"])
+
+    def test_progress_never_uses_yesterdays_close_or_a_stale_tick_for_distance(self) -> None:
+        url = self._ready()
+        self.clock = BEIJING_1210
+        path = f"/api/share/{self._share_id(url)}"
+        with self.Session() as db:
+            q = db.get(StockLatestPrice, SELL_SYMBOL)
+            q.fetched_at = datetime(2026, 11, 3, 12, 10)  # 最新抓取的昨日行情
+            # 依赖卖出的买单保持脱敏，另用普通持仓展示第二笔有效价格。
+            db.add(TradePlanItem(plan_id=self._plan().plan_id, owner_user_id=OWNER, account_id=ACCOUNT,
+                                 symbol="000001.SZ", action="hold", valid_until=MORNING_DATE))
+            q = self._price("000001.SZ", 19.93)
+            db.add(q)
+            q.trade_date, q.source = "20261103", "tushare.rt_k"
+            q.fetched_at = datetime(2026, 11, 3, 11, 30, 10)
+            db.commit()
+        page = self._client().get(path).text
+        self.assertIn("待更新", page)
+        self.assertNotIn("21.57", page)
+        self.assertIn("19.93", page)
+        self.assertIn("11:30", page)
+        self.assertNotIn("12:10 更新", page)
+        self.clock = datetime(2026, 11, 3, 5, 1)
+        page = self._client().get(path).text
+        self.assertNotIn("19.93", page)
+        self.assertNotIn("离计划价还差", page)
 
     def test_page_escapes_agent_text_and_runs_no_script(self) -> None:
         url = self._ready()
@@ -979,10 +1011,76 @@ class PlanPageTests(_PlanCase):
         self.clock = BEIJING_1210
         self._save([self._sell(trigger_price=22.0)], job_run_id="job-2", source="midday", now=datetime(2026, 11, 3, 12, 10))
         second = self._activate("同力天启 限价22.00元 卖2,400", job_run_id="job-2").plan_url
-        page = self._client().get(f"/api/share/{self._share_id(first)}").text
+        with patch("backend.app.plans.page.reconcile_owner") as reconcile:
+            page = self._client().get(f"/api/share/{self._share_id(first)}").text
+            reconcile.assert_not_called()
         self.assertIn("已被新计划替代", page)
-        self.assertIn(second, page)
-        self.assertIn("已被替代", page)
+        self.assertIn("本版已失效", page)
+        self.assertIn("12:10", page)
+        self.assertIn("/?plan_review=" + self._plan("job-2").plan_id, page)
+        self.assertNotIn(second, page)  # 旧分享不泄漏新分享凭证
+        self.assertNotIn("核对卖出", page)
+        self.assertNotIn("离计划价还差", page)
+        self.clock = BEIJING_2200
+        page = self._client().get(f"/api/share/{self._share_id(first)}").text
+        self.assertNotIn("plan_review=", page)
+
+    def test_unpublished_midday_draft_is_not_a_replacement_or_a_live_plan(self) -> None:
+        first = self._ready()
+        self.clock = BEIJING_1210
+        self._save([self._sell(trigger_price=22.0)], job_run_id="job-2", source="midday",
+                   now=datetime(2026, 11, 3, 12, 10))
+        live = self._client().get(f"/api/share/{self._share_id(first)}").text
+        self.assertNotIn("本版已失效", live)
+        self.assertIn("早盘计划进度", live)
+        with self.Session() as db:
+            share = ReportShare(share_id="a"*32, source_type="trade_plan", owner_user_id=OWNER,
+                                title="草稿", content_md="", meta_json="{}", source_ref=self._plan("job-2").plan_id,
+                                expires_at=datetime.utcnow() + timedelta(days=1))
+            db.add(share)
+            db.commit()
+        draft = self._client().get(f"/api/share/{share.share_id}").text
+        self.assertIn("待核", draft)
+        self.assertNotIn("22.00", draft)
+        self.assertNotIn("plan_review=", draft)
+
+    def test_hold_only_report_is_rechecked_by_owner_and_report_even_without_plan_id(self) -> None:
+        self._plan_ready([{"account_id": ACCOUNT, "symbol": SELL_SYMBOL, "action": "hold"}], "继续持有")
+        first = self._plan()
+        with self.Session() as db:
+            items = service.plan_items(db, first.plan_id)
+            morning = service.morning_report_view(db, first, items, "继续持有")
+            morning.pop("plan_id", None)
+            meta = {"morning": morning, "plan_stats": service._plan_stats(items),
+                    "plan_url": "https://stock.example.com/old-progress"}
+            share = ReportShare(share_id="b" * 32, owner_user_id=OWNER, source_type="agent_report",
+                                source_ref=first.report_id, meta_json=json.dumps(meta), title="早盘计划",
+                                content_md="原文留存", expires_at=datetime.utcnow() + timedelta(days=1))
+            db.add(share)
+            db.commit()
+        path = f"/api/share/{share.share_id}"
+        self.assertIn("已生效", self._client().get(path).text)
+        self.clock = BEIJING_1210
+        self._save([self._sell()], job_run_id="job-2", source="midday", now=datetime(2026, 11, 3, 12, 10))
+        self._activate("同力天启 限价22.18元 卖2,400", job_run_id="job-2")
+        page = self._client().get(path).text
+        self.assertIn("本版已失效", page)
+        self.assertIn("12:10", page)
+        self.assertIn("原文留存", page)
+        self.assertIn("/?plan_review=" + self._plan("job-2").plan_id, page)
+        self.assertNotIn("已生效", page)
+        self.assertNotIn("old-progress", page)
+        with self.Session() as db:
+            db.get(TradePlan, self._plan("job-2").plan_id).plan_date = "2026-11-04"
+            db.commit()
+        self.assertNotIn("plan_review=", self._client().get(path).text)
+        with self.Session() as db:
+            db.get(ReportShare, share.share_id).owner_user_id = OWNER + 1
+            db.commit()
+        page = self._client().get(path).text
+        self.assertNotIn("已生效", page)
+        self.assertNotIn("plan_review=", page)
+        self.assertNotIn("原文留存", page)
 
     def test_later_pushes_do_not_overwrite_the_plan_share(self) -> None:
         url = self._ready()

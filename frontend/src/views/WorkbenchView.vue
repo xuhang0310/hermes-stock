@@ -10,6 +10,7 @@ import type {
   DashboardRun
 } from '../types'
 import { beijingFromDb, beijingFromEpoch } from '../utils/datetime'
+import { renderMarkdown } from '../utils/markdown'
 
 type WorkbenchPage = 'askStock' | 'positions' | 'watchlist' | 'digitalHumans' | 'rhythm'
 
@@ -31,6 +32,39 @@ const layoutOpen = ref(false)
 const approvalOpen = ref(false)
 const riskOpen = ref(false)
 const selectedReport = ref<DashboardResearch | null>(null)
+const reportBody = ref('')
+const reportLoading = ref(false)
+const reportError = ref('')
+let reportRequest = 0
+
+function closeReport() {
+  reportRequest++
+  selectedReport.value = null
+  reportLoading.value = false
+  reportBody.value = ''
+  reportError.value = ''
+}
+
+async function openReport(report: DashboardResearch) {
+  const request = ++reportRequest
+  selectedReport.value = report
+  reportLoading.value = true
+  reportBody.value = ''
+  reportError.value = ''
+  try {
+    const detail = await api.reportDetail(report.report_id)
+    if (request !== reportRequest) return
+    if (detail?.report_id !== report.report_id || !detail.content?.trim()) {
+      reportError.value = '暂时无法核对正文，请重试。'
+      return
+    }
+    reportBody.value = detail.content
+  } catch {
+    if (request === reportRequest) reportError.value = '完整报告加载失败，请重试。'
+  } finally {
+    if (request === reportRequest) reportLoading.value = false
+  }
+}
 const selectedRun = ref<DashboardRun | null>(null)
 const runDetailLoading = ref(false)
 const runDetailError = ref('')
@@ -115,6 +149,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  closeReport()
   window.clearInterval(clockTimer)
   document.body.classList.remove('workbench-modal-open')
 })
@@ -488,7 +523,7 @@ function closeRunDetail() {
                       v-if="position.latest_research"
                       class="wb-research-link"
                       type="button"
-                      @click="selectedReport = position.latest_research"
+                      @click="openReport(position.latest_research)"
                     >
                       {{ actionLabel(position.latest_research.action_suggestion) }} · {{ shortTime(position.latest_research.created_at) }}
                     </button>
@@ -531,13 +566,13 @@ function closeRunDetail() {
             <span>今日新增 {{ dashboard.today.reports }} 份</span>
           </header>
           <div v-if="dashboard.reports.length" class="wb-report-list">
-            <button v-for="report in dashboard.reports.slice(0, 3)" :key="report.report_id" type="button" @click="selectedReport = report">
+            <button v-for="report in dashboard.reports.slice(0, 3)" :key="report.report_id" type="button" @click="openReport(report)">
               <span class="wb-agent-mark">{{ (report.display_name || report.agent_name).slice(0, 1) }}</span>
               <span class="wb-report-agent">
                 <strong>{{ report.display_name || report.agent_name }}</strong>
                 <small>{{ report.symbol_name || report.symbol || '市场综述' }}</small>
               </span>
-              <em>{{ report.conclusion || report.title }}</em>
+              <em>{{ report.conclusion ? '摘要 · ' + report.conclusion : report.title }}</em>
               <time>生成 {{ shortTime(report.created_at) }}</time>
               <b>查看报告</b>
             </button>
@@ -680,16 +715,25 @@ function closeRunDetail() {
       </section>
     </div>
 
-    <div v-if="selectedReport" class="wb-modal-backdrop" @click.self="selectedReport = null">
+    <div v-if="selectedReport" class="wb-modal-backdrop" @click.self="closeReport">
       <section class="wb-modal" role="dialog" aria-modal="true" aria-label="研究报告">
         <header>
           <div><span>AGENT REPORT</span><h2>{{ selectedReport.title }}</h2><p>{{ selectedReport.display_name || selectedReport.agent_name }} · 生成 {{ beijingFromDb(selectedReport.created_at) }}</p></div>
-          <button type="button" title="关闭" @click="selectedReport = null">×</button>
+          <button type="button" title="关闭" @click="closeReport">×</button>
         </header>
         <div class="wb-modal-body wb-report-detail">
           <div><span>标的</span><strong>{{ selectedReport.symbol_name || selectedReport.symbol || '全市场' }}</strong></div>
           <div><span>操作建议</span><strong>{{ actionLabel(selectedReport.action_suggestion) }}</strong></div>
-          <section><h3>结论</h3><p>{{ selectedReport.conclusion || '暂无结构化结论' }}</p></section>
+          <section class="wb-report-content">
+            <h3>报告正文</h3>
+            <p v-if="reportLoading" role="status">正在加载完整报告…</p>
+            <template v-else-if="reportError">
+              <p role="alert">{{ reportError }}</p>
+              <button type="button" @click="openReport(selectedReport)">重试</button>
+              <template v-if="selectedReport.conclusion"><h3>摘要</h3><p>{{ selectedReport.conclusion }}</p></template>
+            </template>
+            <article v-else class="markdown-body" v-html="renderMarkdown(reportBody)"></article>
+          </section>
           <section><h3>风险点</h3><p>{{ selectedReport.risk_points || '暂无结构化风险点' }}</p></section>
         </div>
       </section>
